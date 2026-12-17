@@ -768,6 +768,60 @@ var macCodePatches = []codePatch{
 // subcache (.01-.79) has a uuid of its own; the main file's identifies the set.
 const proMaxCacheUUID = "5d69d3ebd9643dc990f55c3e0a5d6a7b"
 
+// PosterBoard -[PBFHomeScreenPreviewImageBuilder _imageForView:] (24B156 arm64e.x1,
+// x2 = the view at entry). This build renders the view's layer into an IOSurface through
+// a Metal texture and CARenderer; without a Metal device the command queue is nil. Draw
+// the layer into a UIKit bitmap instead, as posterSnapshot does for the arm64e cache:
+// layer = [view layer]; scale = [layer contentsScale]; size = [layer bounds].size;
+// UIGraphicsBeginImageContextWithOptions(size, NO, scale); ctx = last entry of UIKit's
+// context stack (_GetContextStack); [layer renderInContext:ctx]; ui =
+// UIGraphicsGetImageFromCurrentImageContext(); retain it into x28; end the context; join
+// the epilogue at 0x220CA1E3C (mov x0, x28; restore; b objc_autoreleaseReturnValue).
+func posterSnapshotProMax() []uint32 {
+	const epilogue = 0x220CA1E3C
+	// The original prologue (stack frame 0xd0, stack canary at sp + 0x48), kept so the
+	// epilogue's canary check and register restores match.
+	w := []uint32{0xDAC1A7FE, 0xD10343FF, 0x6D052BEB, 0x6D0623E9, 0xA9076FFC, 0xA90867FA,
+		0xA9095FF8, 0xA90A57F6, 0xA90B4FF4, 0xA90C7BFD, 0x910303FD, 0x9023AA88, 0xF940A508,
+		0xF9400108, 0xF90027E8}
+	pc := func() uint64 { return posterPCProMax + 4*uint64(len(w)) }
+	emit := func(words ...uint32) { w = append(w, words...) }
+	mov := func(d, m uint32) { emit(0xAA0003E0 | m<<16 | d) }
+	bl := func(a uint64) { emit(branch(pc(), a) | 0x80000000) }
+	longBl := func(a uint64) {
+		ad, add := adrpAdd(pc(), 16, a)
+		emit(ad, add, 0xD63F0200)
+	}
+	mov(24, 2)       // x24 = view
+	mov(0, 24)
+	bl(0x220005560)  // [view layer]
+	mov(19, 0)       // x19 = layer
+	bl(0x22000BE80)  // [layer contentsScale] -> d0
+	emit(0x1E604008) // fmov d8, d0
+	mov(0, 19)
+	bl(0x220002300) // [layer bounds] -> d0..d3
+	emit(0x1E604049, 0x1E60406A, 0x1E604120, 0x1E604141, 0x1E604102) // d9=w, d10=h, d0=w, d1=h, d2=scale
+	emit(0x52800000, 0x52800001)                                     // w0 = NO, w1 = 0
+	longBl(0x1848A0584) // UIGraphicsBeginImageContextWithOptions
+	emit(0x52800000)
+	longBl(0x18475553C) // _GetContextStack(0)
+	// ctx = stack[count - 1] (entries of 0x18 from stack + 8)
+	emit(0xB9400008, 0x71000508, 0x91002009, 0x5280030A, 0x9BAA7D08, 0xF8686920)
+	mov(2, 0)
+	mov(0, 19)
+	bl(0x220013AC0) // [layer renderInContext:ctx]
+	emit(0x52800000)
+	longBl(0x1848A0FAC) // UIGraphicsGetImageFromCurrentImageContext
+	mov(19, 0)
+	longBl(0x1804069E4) // objc_retain(image)
+	mov(28, 0)          // x28 = retained UIImage
+	longBl(0x1848A113C) // UIGraphicsEndImageContext
+	emit(branch(pc(), epilogue))
+	return w
+}
+
+const posterPCProMax = 0x220CA1B4C
+
 // The arm64e.x1 cache's own patches, re-authored against the 24B156 iPhone19,3
 // cache (arm64e.x1 code differs: pacibsp/paciasp become pacibsppc/paciasppc,
 // retaa becomes retabsppc/retabsppcr, pointer adds may be addpt/subpt). First
@@ -836,6 +890,123 @@ var proMaxCodePatches = []codePatch{
 	// tail-calls defaultATX (b objc_msgSend$defaultATX); make it tail-call +png
 	// instead (0x1B3611510), as the old cache's did to its +png. (Old cache: 0x1B409055C.)
 	{addr: 0x1B35BB178, expect: []uint32{0x152A9166}, words: []uint32{0x140158E6}},
+	// NeutrinoCore: -[NUDevice_iOS _newRendererWithOptions:error:] branches on
+	// -shouldRenderUsingMetal; without a Metal device it falls into an assert
+	// ("Software renderer is unsupported" at 0x1BEEB1EFD: SBRendererService black
+	// wallpaper, widget renderers). Its failing branch (entered by cbz w0 at
+	// 0x1BECD0D14) returns [[NUSoftwareRenderer alloc] initWithOptions:options]
+	// instead: load the class from its superref slot 0x1E1695A78, alloc through
+	// the selector stub for alloc (0x1C00853D0), call initWithOptions:
+	// (0x1C003A320) with the retained options in x19, then join the Metal path's
+	// tail at 0x1BECD0D24 (mov x20, x0; release x19; mov x0, x20; epilogue).
+	// (Old cache: 0x1BFA6F470.)
+	{addr: 0x1BECD0D48, sum: "3fbda17051a109ac266985b452d9750a04002312294716335a58b04cc7e70637",
+		words: []uint32{0xB0114E28, 0xF9453D00, 0x944ED1A0, 0xAA1303E2, 0x944DA572, 0x17FFFFF2}},
+	// BackBoardServices _FBSSnapshot: builds snapshot options with kCASnapshotFormatWideGamut
+	// = (x24 == 1) (cmp x24, #1; cset w2, eq; numberWithBool:). With the 8-bit framebuffer
+	// the wide-gamut request yields a two-plane 'b3a8' surface the software compositor leaves
+	// transparent (PosterBoard keeps that as the wallpaper preview). Request standard gamut
+	// instead: the cset becomes mov w2, #0. (Old cache: 0x1A88B49DC, same cset instruction
+	// word and sum.)
+	{addr: 0x1A7B65770, expect: []uint32{0x1A9F17E2}, sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
+		words: []uint32{0x52800002}},
+	// QuartzCore: no display claims extended colours (bit 4 of the CADisplay flags word,
+	// built from the 8-bit framebuffer's display flags), so UIKit traits take sRGB while
+	// the firmware's asset catalogues are thinned for P3 and apps asking for sRGB get nil
+	// (Journal ends on that as it opens). -[CADisplay supportsExtendedColors] (which reads
+	// that bit and is what apps query) always reports YES. (Old cache: flags copy forced
+	// bit 3 at 0x1843DA054.)
+	{addr: 0x1842BE804, expect: []uint32{0xDAC1A7FE}, sum: "f184997d8d31ed2f4c5a5fe6b7583123a81f327384fef3e1d5560900fffea52a",
+		words: []uint32{0x52800020, 0xD65F03C0}},
+	// PosterBoard -[PBFHomeScreenPreviewImageBuilder _imageForView:]: draws the view's
+	// layer through a Metal texture and CARenderer, whose command queue is nil without a
+	// device. Draw it into a UIKit bitmap instead (layer.renderInContext: at its scale);
+	// see posterSnapshotProMax. (Old cache: 0x222D56470.)
+	{addr: posterPCProMax, expect: []uint32{0xDAC1A7FE}, sum: "6b96db091f60752662d976a0cfbf180e689c3af5f587c5972c9757d0155e6db7",
+		words: posterSnapshotProMax()},
+	// WebCore RenderLayerBacking::screenContentsFormats(): with a P3 display the web
+	// process paints RGBA10 ("b3a8") and RGBA16F ("w30r") tiles that the software
+	// compositor leaves blank (the page's links still work). Report only RGBA8
+	// (ContentsFormat::RGBA8 = 1) for the layer backing: every layer asks for standard
+	// contents. (Old cache: 0x1A0687AC4, PlatformCALayer::contentsFormatForLayer's
+	// mov w0, #1.)
+	{addr: 0x1A0990F5C, sum: "c1fa7bffd35a6d28eac5b2072034c061b4e73948b7e61becb45dbb8ac4413ac6",
+		words: []uint32{0x52800020, 0xD65F03C0}},
+	// Photos: +[PRSCodableImage dataRepresentationForImage:error:]'s block-invoke
+	// builds the image destination with UTTypeHEIC (slot 0x1E0120EE0, same object as
+	// _UTTypeHEIC$lazyGOT 0x1E2F2A148) and its slot's value is what
+	// initWithTypeRecord:... gets. Use UTTypePNG instead: _UTTypePNG$lazyGOT at
+	// 0x1E2F2A170, same page 0x1E2F2A000; only adrp and the ldr offset change
+	// (0xEE0 -> 0x170), the following ldr x2,[x8] is shared. PNG is what the
+	// software compositor can decode for the photo previews. (Old cache:
+	// 0x1C50FF230's block with UTTypePNG directly, 0x1C50FF3F4 in 24B156.)
+	{addr: 0x1C50FF3F4, sum: "b15ed6638034ceb5ec27105e47db6669d3afc80e541f63996c8a7cd62b7b5cbc",
+		words: []uint32{0xF00EF148, 0xF940B908, 0xF9400102}},
+	// Photos: +[PFParallaxAssetResource saveImage:toURL:error:] picks the destination
+	// type the same way from the same HEIC slot (0x1E0120EE0): adrp page -> the
+	// _UTTypePNG$lazyGOT slot at 0x1E2F2A170 (ldr offset 0xEE0 -> 0x170), then the
+	// shared ldr x0,[x8]; identifier and CGImageDestinationCreateWithURL then build a
+	// PNG destination. (Old cache: 0x1B36CFF20-ish with UTTypePNG, 0x1B36CF7A8 in 24B156.)
+	{addr: 0x1B36CF7A8, sum: "66427e156e7ac369fe6749adcfede6eae3738ce741c7238b4fd48b4e556e17b9",
+		words: []uint32{0xF017C2C8, 0xF940B908, 0xF9400100}},
+	// AirPlaySupport rtPTPClockServer_registerClientInternal (24B156 x1): the first
+	// client makes a CM8021ASClock, which needs the kernel's IOTimeSync gPTP services
+	// ikernel has not; real-time audio to AirPlay never starts (-16060). Store
+	// CFRetain(CMClockGetHostTimeClock()) in server->clock (x20 + 0x10) instead and
+	// carry on at 0x226C4AB8C: the function's error-logging block (only entered by the
+	// cbnz at 0x226C4AB88, now unreachable) is replaced by the replacement sequence:
+	// CMClockGetHostTimeClock (0x18EB5DB0C) then CFRetain (0x1805F1FE8), both via
+	// x16, str x0, [x20, #0x10], b 0x226C4AB8C. (Old cache: 0x229366CC8.)
+	{addr: 0x226C4AB74, sum: "eaa611a783c71091852e317cf8fcbe55cb87455957bab7b58c3b628cd8a8e617",
+		words: []uint32{0x14000018}},
+	{addr: 0x226C4ABD4, sum: "5cbde93fde59b7febb5ef53aa88c56a06016d3a4d795f9324e412b8cbab81632",
+		words: []uint32{0xF0B3F890, 0x912C3210, 0xD63F0200, 0xF0ACCD30, 0x913FA210, 0xD63F0200,
+			0xF9000A80, 0x17FFFFE7}},
+	// Its getRelativeRateAndAnchor (0x226C4A934) converts host times through
+	// CM8021ASClockConvertHostTimeToClockTime (0x18EC09AC0), which returns zero for
+	// any other clock. Take CMTimeMaximum(h, h) (the same CoreMedia routine it calls
+	// at 0x226C4AA5C: 0x18EB612F4, stub 0x22813B730) with x0 = x1 = the time in
+	// sp + 0x40 in both calls, so the clock's time is host time at rate 1 as for the
+	// old cache's snapshot. The x2 outputs left zero are equal, ending the retry
+	// loop. (Old cache: 0x229366B38 / 0x229366B5C -> CMTimeMaximum stub.)
+	{addr: 0x226C4A9C4, sum: "91022e14e8c56f352a3a5ba7648def667b8febcce5b0d53e3f737029dabafc4e",
+		words: []uint32{0x910103E0}},
+	{addr: 0x226C4A9E4, sum: "149873ade3dc28bdbd63324e1077226c8685f287dc1245016c5f9494f16018ae",
+		words: []uint32{0x9453C353}},
+	{addr: 0x226C4A9E8, sum: "91022e14e8c56f352a3a5ba7648def667b8febcce5b0d53e3f737029dabafc4e",
+		words: []uint32{0x910103E0}},
+	{addr: 0x226C4AA08, sum: "e309a640a52cf7e2aeb51f0af89caaf091e429e9972b76ee5f5a5fdc7075b9d8",
+		words: []uint32{0x9453C34A}},
+	// H264SW (24B156 x1): a non-reference B picture can repeat the preceding reference's
+	// frame_num in some streams. With gaps enabled, treating that as a full wrap fills the
+	// reference list with missing pictures and turns subsequent frames green (#2139).
+	// H.264 8.2.5.2 excludes both PrevRefFrameNum and its modular successor. The cbz w8
+	// at 0x2434CB100 (imm 0x90, word 0x34000488) is changed to branch to +0xC
+	// (0x2434CB10C, the field path's equality check) before the common successor check
+	// (cbz w8, 0x2434CB190), for frames only (cbz w8, word 0x34000068). Genuine gaps still
+	// take the usual path. Same instruction word and sum as the old cache's 0x2460E7C48.
+	{addr: 0x2434CB100, sum: "9b8402508b5fcaa482a2300aacc7bbe77762bd698de8c86b7de0ea0d67b7511c",
+		words: []uint32{0x34000068}},
+	// IconServices: -[ISConcreteIcon _prepareImagesForImageDescriptors:] inlines the
+	// layered-icon cache exclusion (the old ISShouldSkipCacheForIcon): with no ignoreCache
+	// it checks isKindOfClass:ISLayeredIcon and skips -_cachedImageForDescriptor:. The
+	// calendar icon's rendered date is part of its cache key and the clock's hands are
+	// drawn separately, so allow those two type identifiers to use the cached image as
+	// the old cache did, keeping the exclusion for Siri and the other layered icons.
+	// At 0x1C11ED934 the tbz w0 (not layered -> use cache) becomes a branch to a
+	// trampoline in the zero padding at the end of the image's __TEXT (0x1C1266A00):
+	// not layered -> cached path; else [self typeIdentifier]: nil or neither
+	// com.apple.application-icon.clock.base nor ...calendar.base -> skip cache
+	// (0x1C11ED938), either one -> cached path (0x1C11EDD60). LR and x19 are saved
+	// around the two selector stubs (typeIdentifier 0x1C00373E0, isEqualToString:
+	// 0x1C00110E0). (Old cache: 0x1C2059ED8 ISShouldSkipCacheForIcon.)
+	{addr: 0x1C11ED934, sum: "2321a196c9b5e2d5a1b354d6bcb17b8025ec424fedeeff8114e784e9bd260206",
+		words: []uint32{0x1401E433}},
+	{addr: 0x1C1266A00, sum: "5b6fb58e61fa475939767d68a446f97f1bff02c0e5935a3ea8bb51e6515783d8",
+		words: []uint32{0x34000260, 0xA9BF4FFE, 0xAA1703E0, 0x97B74275, 0xB4000180,
+			0xAA0003F3, 0x9012E9A2, 0x91070042, 0xAA1303E0, 0x97B6A9AF, 0x35000100,
+			0xAA1303E0, 0xD0139F42, 0x913A6042, 0x97B6A9AA, 0x35000060, 0xA8C14FFE,
+			0x17FE1BBD, 0xA8C14FFE, 0x17FE1CC5}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;

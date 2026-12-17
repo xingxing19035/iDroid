@@ -57,19 +57,44 @@ def maps():
 
 
 def which(vmaddr):
-    for a, s, p, fo in maps():
+    import bisect
+    ms = maps()
+    if not getattr(which, "_starts", None) or len(which._starts) != len(ms):
+        which._starts = [m[0] for m in ms]
+    i = bisect.bisect_right(which._starts, vmaddr) - 1
+    if i >= 0 and ms[i][0] <= vmaddr < ms[i][0] + ms[i][1]:
+        a, s, p, fo = ms[i]
+        return p, fo + (vmaddr - a)
+    for a, s, p, fo in ms:
         if a <= vmaddr < a + s:
             return p, fo + (vmaddr - a)
     return None, None
 
 
+_fds = {}
+
+
 def read(vmaddr, n):
+    import os as _os
     p, off = which(vmaddr)
     if p is None:
         raise KeyError(f"{vmaddr:#x} not mapped")
-    with open(p, "rb") as f:
-        f.seek(off)
-        return f.read(n)
+    fd = _fds.get(p)
+    if fd is None:
+        fd = _os.open(p, _os.O_RDONLY | getattr(_os, "O_BINARY", 0))
+        _fds[p] = fd
+    _os.lseek(fd, off, _os.SEEK_SET)
+    return _os.read(fd, n)
+
+
+def cstr(vmaddr, limit=200):
+    out = bytearray()
+    while len(out) < limit:
+        c = read(vmaddr + len(out), 1)
+        if not c or c == b"\0":
+            break
+        out += c
+    return out.decode("utf-8", "replace")
 
 
 def read_words(vmaddr, nwords):

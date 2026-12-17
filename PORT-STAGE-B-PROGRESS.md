@@ -121,7 +121,7 @@
 
 ---
 
-## 4. 阶段 B2 进度:proMaxCodePatches 已完成 10 / 33
+## 4. 阶段 B2 进度:proMaxCodePatches 已完成 25 / 33
 
 ### 4.1 第一批(commit 0684709,经真实 prepare 验证)
 | # | 旧地址 | 新地址 | 改动 |
@@ -166,6 +166,40 @@ ChronoServices IconStore x2、SpringBoard SBCreateSnapshot x2、layeredIconCache
   0x1E2F2A000,再 `ldr [x8,#imm]`);其值在 cache-test 中解析为 0x1E0BDA790 / 0x1E0BDA8B8。
 - 部分导出函数不在本地符号库内(如 CMClockGetHostTimeClock),AirPlay 4 处需先解析
   GOT/stub 或改用等效可定位调用。
+
+
+### 4.3 第三批(第 11-25 处,均经 `fwprep cache -patch-only cache-test` 与回读验证)
+
+| # | 新地址 | 说明 |
+|---|---|---|
+| 11 | 0x1BECD0D48 | NeutrinoCore -[NUDevice_iOS _newRendererWithOptions:error:] 无 Metal 分支改为 NUSoftwareRenderer |
+| 12 | 0x1A7B65770 | BackBoardServices _FBSSnapshot 强制标准色域(mov w2,#0) |
+| 13 | 0x1842BE804 | QuartzCore -[CADisplay supportsExtendedColors] 返回 YES |
+| 14 | posterPCProMax | PosterBoard PBFHomeScreenPreviewImageBuilder 改 UIKit 位图渲染 |
+| 15 | 0x1A0990F5C | WebCore RenderLayerBacking::screenContentsFormats() 只报 RGBA8 |
+| 16 | 0x1C50FF3F4 | PRSCodableImage 目标 UTTypeHEIC 槽改为 UTTypePNG 槽 |
+| 17 | 0x1B36CF7A8 | PFParallaxAssetResource 同上改为 PNG |
+| 18-23 | 0x226C4AB74 等 | AirPlaySupport rtPTPClockServer(host 时钟代替 CM8021ASClock,6 条) |
+| 24 | 0x2434CB100 | H264SW cbz w8 改为 cbz w8,#0xC(非参考 B 帧重复 frame_num,与原补丁同字同 sum) |
+| 25 | 0x1C11ED934 + 0x1C1266A00 | IconServices _prepareImagesForImageDescriptors 内联的 layered-icon 缓存排除:clock.base/calendar.base 走缓存,trampoline 在 __TEXT 尾部零填充 |
+
+验证:`wsl_build_patch.sh` 输出 BUILD_OK / PATCH_OK;`ct.py` 回读 patch 后字全部匹配
+(0x2434CB100 = 0x34000068;0x1C11ED934 = 0x1401E433;0x1C1266A00 起 20 字全对)。
+
+### 4.4 剩余 8 处旧补丁语义对应的新目标(未完成)
+- **ChronoServices IconStore x2**(.03;旧 0x18BFF7CAC / 0x18C07A738):新 build 在
+  `TtC14ChronoServices9IconStore` 的 Swift 写图标代码(0x18bde5xxx-0x18bdefxxx),
+  `ImageFormat` enum(astc/jpeg/heic/png,"heic" 0x18be21dba)+ `ImageFormat->UTType`
+  helper 0x18bd70ef8;待定位 heic 选择分支改为 png。
+- **PFFigEncodeCVPixelBufferToData/ToURL x2**(.13;旧 0x1B41B2820/0x1B41B2640,原补丁同字
+  `add x8,x8,#0x7a0`):`hvc1` 0x1b0c33d45 / `jpeg` 0x1b0c8748a 常量,0 直接引用;
+  待从 `__PFFigTranscodeImageToJPEG` 0x1b36d8714 等 PFFig 符号定位编码参数站点。
+- **WeatherUI x4**(.28;旧 0x204EF2CE0/0x204EB8A9C/0x2051E8F9C/0x2051E9018,均为 branch):
+  `WeatherConditionBackgroundManager` / `MicaBackgroundAnimation`,metadata 在 .54.dylddata;
+  待从 `pendingRequests` 串(0x20350356c)引用者定位方法。
+- **SpringBoard SBCreateSnapshotBelowWindow x2**(.36;旧 0x227045778/0x2270457B8):
+  新 build 只剩 `_SBCreateSnapshotBelowWindowWithOptions.cold.1` 0x225280f50,无正常符号;
+  待从日志/断言串(0x26b9848a8/0x26b9848c8)找调用点。
 
 ---
 
