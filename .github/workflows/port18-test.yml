@@ -30,15 +30,17 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
 
       - name: Install C compiler (CGO, needed by lzfse-cgo)
         run: sudo apt-get update && sudo apt-get install -y gcc
 
-      - name: Build fwprep
+      - name: Build fwprep (via with-apfs.sh, applies the go-apfs patch)
         run: |
           cd tools/fwprep
-          go build -o "$GITHUB_WORKSPACE/fwprep" .
+          CGO_ENABLED=1 ./with-apfs.sh build -o "$GITHUB_WORKSPACE/fwprep" .
+          test -f "$GITHUB_WORKSPACE/fwprep"
 
       - name: Fetch cryptex member from Apple CDN (Range, no full IPSW)
         run: |
