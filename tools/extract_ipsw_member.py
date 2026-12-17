@@ -61,7 +61,7 @@ def find_member(tail, total_size, tail_base, member):
         method = v[4]
         u, c, lo = parse_zip64(extra, u, c, lo)
         if name == member:
-            return {"offset": lo, "csize": c, "usize": u, "method": method}
+            return {"offset": lo, "csize": c, "usize": u, "method": method, "crc": v[7]}
         pos = i + 46 + nl + el + cl
 
 
@@ -122,6 +122,16 @@ def main():
             tail_dec = d.flush()
             if tail_dec:
                 f.write(tail_dec)
+    if m.get("crc") and m["method"] == 0:
+        import zlib
+        crc = 0
+        with open(out, "rb") as f:
+            for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+                crc = zlib.crc32(chunk, crc)
+        if crc != m["crc"]:
+            print(f"CRC MISMATCH: got {crc:08x}, expected {m['crc']:08x} — download corrupt", file=sys.stderr)
+            sys.exit(3)
+        print(f"crc32 OK: {crc:08x}")
     print(f"done: {out}")
 
 

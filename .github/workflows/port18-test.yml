@@ -52,6 +52,11 @@ jobs:
           ./fwprep decrypt cryptex.aea cryptex.dmg
           ls -la cryptex.dmg
 
+      - name: Diagnose APFS layout (ls)
+        continue-on-error: true
+        run: |
+          ./fwprep ls cryptex.dmg | head -40
+
       - name: Extract dyld shared cache
         run: |
           ./fwprep extract cryptex.dmg cache-out "System/Library/dyld" || \
