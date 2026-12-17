@@ -763,9 +763,10 @@ var macCodePatches = []codePatch{
 
 // The iPhone 18 Pro Max (iPhone19,3) cache: iOS 27.2.1 (24B156), the first
 // arm64e.x1 firmware. Its main file is dyld_shared_cache_arm64e_x1 and this is
-// the uuid in its header (offset 0x58); every subcache (.01-.79) has a uuid of
-// its own, so the main file's is the one that identifies the cache.
-const proMaxCacheUUID = "ebd3695d64d9c93d90f55c3e0a5d6a7b"
+// the uuid in its header (offset 0x58), in the file's byte order as the ids
+// above are (as a UUID string: EBD3695D-64D9-C93D-90F5-5C3E0A5D6A7B). Every
+// subcache (.01-.79) has a uuid of its own; the main file's identifies the set.
+const proMaxCacheUUID = "5d69d3ebd9643dc990f55c3e0a5d6a7b"
 
 // The arm64e.x1 cache's own patches. Every address in the list below was
 // authored against the arm64e cache, so none of them applies here; until the
