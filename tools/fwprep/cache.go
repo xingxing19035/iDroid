@@ -797,6 +797,40 @@ var proMaxCodePatches = []codePatch{
 	// (0x1C9D74820, mov x0, #0; ret): no device, no handler; a device goes on
 	// as before. (Old cache: 0x1CADFADFC -> 0x1CAE33654.)
 	{addr: 0x1C9D3CD0C, expect: []uint32{0xDAC1A7FE}, words: []uint32{cbz64(0x1C9D3CD0C, 1, 0x1C9D74820)}},
+	// CA::OGL::Context::push_surface asserts on a surface missing from the context's lists
+	// (line 1309 in this build); the software context's IOSurface wrapper never adds its
+	// surface (the Metal one does), which ends backboardd at the app-to-home zoom. Its
+	// not-found branch (after the list scan, cbnz to the found path at 0x1842B3878) adds it
+	// instead: mov x0, x21; mov x1, x20; bl Context::track_surface (the add this build
+	// calls 0x18435899C, the old cache's add_surface); b found. Harmless where Metal runs:
+	// only a surface that used to assert goes this way. (Old cache: 0x18434F8C4.)
+	{addr: 0x1842B3840, sum: "e90f5b09e4658c56cd2d152f05529d07ea4dc249ba5332b5b3cb49b3439a2446",
+		words: []uint32{0xAA1503E0, 0xAA1403E1, 0x94029455, 0x1400000B}},
+	// CoreImage: -[CIContext initWithOptions:] without a Metal device falls back to the GL
+	// context (nil on iOS 27): make it the CPU one (CI::SWContext) instead. Here the GL
+	// call is objc_msgSend's stub for internalGLContextWithOptions: at 0x1A51881C0; its
+	// sibling stub for internalSWContextWithOptions: (0x1A804EFE0) takes the same args
+	// (x0 class, x2 options). (Old cache: 0x1A59AD2A8 -> objc_msgSend$internalSW...)
+	{addr: 0x1A51881C0, expect: []uint32{0x94BB1B7C}, words: []uint32{0x94BB1B88}},
+	// Drop the nil exit for "GLES 3 but no Metal" ("No supported back-end renderer is
+	// usable.", cold.2): the tbz after the isMetalAvailable probe becomes a nop, so the
+	// GL call above is reached and replaced by the CPU context. (Old cache: 0x1A59AD100.)
+	{addr: 0x1A5188018, sum: "e6e0c83a03401f664e9075aeed341daf28fddc1292b8a5d2bb47827196dc7c65", words: []uint32{0xD503201F}},
+	// CMCapture: cameracaptured's shader preload block invokes PrewarmThreadSafeSBPs to
+	// dlopen Apple-ISP VideoProcessor bundles (VIS, NRF, SDOF, Disparity, SmartStyle,
+	// CMImaging) and compile thousands of unused compute pipelines through gpu-host
+	// during boot. Skip the call (nop) while keeping the rest of the block so
+	// sDeferredShaderCacheCopySemaphore and gShaderPreloadingCompleted still finish
+	// cleanly; shaders Camera2 actually uses compile lazily when Camera opens.
+	// (Old cache: 0x1B0929CE8; block invoke: FigCapturePreloadShadersInternal_block_invoke_2.)
+	{addr: 0x1B074E658, expect: []uint32{0x940000D8}, words: []uint32{0xD503201F}},
+	// SpringBoardHome: App Library normally uses Spotlight, whose indexers are disabled in
+	// launchd.go. In -[SBHIconLibraryTableViewController _setupLibrary] load the
+	// SBHIconLibraryPredicateQueryEngine class (slot 0x1E1839DB0, next to the Spotlight
+	// engine's at 0x1E1839DD0 on the same page) to search the icon model locally: only
+	// the ldr's offset changes (0xdd0 -> 0xdb0), the adrp already names the page.
+	// (Old cache: 0x1C5B15168, two words to another page's slot 0x1E181BD08.)
+	{addr: 0x1C4B77770, expect: []uint32{0xF946E900}, words: []uint32{0xF946D900}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
