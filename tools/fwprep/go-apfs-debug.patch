@@ -4,15 +4,15 @@
 # dump the child block (set IDROID_APFS_DEBUG=1).
 --- a/reader.go
 +++ b/reader.go
-@@ -16,6 +16,7 @@
- 	"fmt"
+@@ -18,6 +18,7 @@
+ 	"golang.org/x/crypto/sha3"
  	"io"
  	"io/fs"
 +	"os"
  	"slices"
  	"sort"
  	"strings"
-@@ -274,21 +275,31 @@
+@@ -279,29 +280,34 @@
  	// A sealed volume names its seal hash algorithm in its integrity metadata
  	// object; older volumes omit it and default to SHA-256.
  	r.hashType = sealHashSHA256
@@ -21,7 +21,15 @@
 -		if imOid := le.Uint64(volume[1024:1032]); imOid != 0 {
 -			if addr, merr := r.mapping(r.omap, imOid, r.transaction); merr == nil {
 -				if im, berr := r.block(addr); berr == nil && len(im) >= 44 {
--					if t := le.Uint32(im[40:44]); t >= sealHashSHA256 && t <= sealHashSHA3_512 {
+-					t := le.Uint32(im[40:44])
+-					// iOS 27.x cryptex images declare 0x106 (262); the low
+-					// byte selects the algorithm (6 = SHA3-256, confirmed
+-					// empirically: sha3_256 of the child block equals the
+-					// parent's stored hash).
+-					if t >= 0x100 {
+-						t &= 0xFF
+-					}
+-					if t >= sealHashSHA256 && t <= sealHashSHA3_512 {
 -						r.hashType = t
 -					}
 -				}
@@ -34,10 +42,13 @@
 +			imdbg = fmt.Sprintf("imoid=%#x addr=%#x loaderr=%v", imOid, imAddr, berr)
 +		} else {
 +			t := le.Uint32(im[40:44])
++			if t >= 0x100 {
++				t &= 0xFF
+ 			}
 +			if t >= sealHashSHA256 && t <= sealHashSHA3_512 {
 +				r.hashType = t
- 			}
-+			imdbg = fmt.Sprintf("imoid=%#x addr=%#x im32_48=%x type=%d", imOid, imAddr, im[32:48], t)
++			}
++			imdbg = fmt.Sprintf("imoid=%#x addr=%#x im32_48=%x type=%d norm=%d", imOid, imAddr, im[32:48], le.Uint32(im[40:44]), r.hashType)
  		}
  	}
  	r.root, err = r.mapping(r.omap, r.rootOID, r.transaction)
@@ -51,7 +62,7 @@
  	return r, nil
  }
  
-@@ -336,6 +347,13 @@
+@@ -349,6 +355,13 @@
  			block.sumLen, block.summed = n, true
  		}
  		if len(hash) > block.sumLen || !bytes.Equal(hash, block.sum[:len(hash)]) {
@@ -65,7 +76,7 @@
  			return nil, fmt.Errorf("APFS child hash mismatch")
  		}
  	}
-@@ -531,11 +549,36 @@
+@@ -544,11 +557,36 @@
  				}
  				child += r.rootOID
  				childHash = rec.value[8 : 8+r.hashSize()]
@@ -90,8 +101,8 @@
 +				if alt, merr := r.mapping(r.omap, childOid, ^uint64(0)); merr == nil {
 +					if blk, berr := r.load(alt, r.sealed); berr == nil {
 +						s256 := sha256.Sum256(blk.data)
-+						s512 := sha512.Sum512_256(blk.data)
-+						fmt.Printf("apfsdbg: altaddr=%#x sha256=%x sha512_256=%x parentHash=%x\n", alt, s256, s512, childHash)
++						s3 := sha3.Sum256(blk.data)
++						fmt.Printf("apfsdbg: altaddr=%#x sha256=%x sha3_256=%x parentHash=%x\n", alt, s256, s3, childHash)
 +					} else {
 +						fmt.Printf("apfsdbg: altaddr=%#x loaderr=%v\n", alt, berr)
 +					}

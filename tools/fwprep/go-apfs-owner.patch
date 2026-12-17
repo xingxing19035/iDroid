@@ -3,18 +3,22 @@
 # Expose APFS inode owner/group alongside mode for set-ID system files.
 # Honor the sealed volume's declared seal hash type (integrity metadata
 # object, im_hash_type) instead of hard-coding SHA-256; iOS 27 cryptex
-# images default to SHA-512/256, so child-hash verification failed.
+# images use SHA3-256 (type 0x106), so SHA-256 verification failed.
 --- a/reader.go
 +++ b/reader.go
-@@ -11,6 +11,7 @@
+@@ -11,8 +11,11 @@
  	"cmp"
  	"compress/zlib"
  	"crypto/sha256"
 +	"crypto/sha512"
++
  	"encoding/binary"
  	"fmt"
++	"golang.org/x/crypto/sha3"
  	"io"
-@@ -95,6 +96,7 @@
+ 	"io/fs"
+ 	"slices"
+@@ -95,6 +98,7 @@
  	root        uint64
  	extentRoot  uint64
  	sealed      bool // the volume sets APFS_INCOMPAT_SEALED_VOLUME
@@ -22,7 +26,7 @@
  	cache       *lru.Cache[uint64, *readerBlock]
  }
  
-@@ -106,10 +108,56 @@
+@@ -106,10 +110,59 @@
  	node        *readerNode
  	data        []byte
  	checksummed bool
@@ -69,7 +73,10 @@
 +	case sealHashSHA512_256, sealHashSHA512Dep:
 +		s := sha512.Sum512_256(data)
 +		return s[:], len(s), nil
-+	case sealHashSHA3_256, sealHashSHA3_384, sealHashSHA3_512:
++	case sealHashSHA3_256:
++		s := sha3.Sum256(data)
++		return s[:], len(s), nil
++	case sealHashSHA3_384, sealHashSHA3_512:
 +		return nil, 0, fmt.Errorf("unsupported seal hash type %d", hashType)
 +	default:
 +		s := sha256.Sum256(data)
@@ -80,7 +87,7 @@
  type record struct{ key, value []byte }
  
  func (r record) object() uint64 { return le.Uint64(r.key) & types.OBJ_ID_MASK }
-@@ -144,6 +192,8 @@
+@@ -144,6 +197,8 @@
  	io.ReaderAt
  	Size int64
  	Mode fs.FileMode
@@ -89,7 +96,7 @@
  }
  
  // OpenReader opens the container held in the first size bytes of source, using
-@@ -221,6 +271,20 @@
+@@ -221,6 +276,28 @@
  	r.rootOID = le.Uint64(volume[136:])
  	r.extentRoot = le.Uint64(volume[1032:])
  	r.sealed = le.Uint64(volume[56:])&uint64(types.APFS_INCOMPAT_SEALED_VOLUME) != 0
@@ -100,7 +107,15 @@
 +		if imOid := le.Uint64(volume[1024:1032]); imOid != 0 {
 +			if addr, merr := r.mapping(r.omap, imOid, r.transaction); merr == nil {
 +				if im, berr := r.block(addr); berr == nil && len(im) >= 44 {
-+					if t := le.Uint32(im[40:44]); t >= sealHashSHA256 && t <= sealHashSHA3_512 {
++					t := le.Uint32(im[40:44])
++					// iOS 27.x cryptex images declare 0x106 (262); the low
++					// byte selects the algorithm (6 = SHA3-256, confirmed
++					// empirically: sha3_256 of the child block equals the
++					// parent's stored hash).
++					if t >= 0x100 {
++						t &= 0xFF
++					}
++					if t >= sealHashSHA256 && t <= sealHashSHA3_512 {
 +						r.hashType = t
 +					}
 +				}
@@ -110,7 +125,7 @@
  	r.root, err = r.mapping(r.omap, r.rootOID, r.transaction)
  	if err != nil {
  		return nil, err
-@@ -251,9 +315,12 @@
+@@ -251,9 +328,12 @@
  	return block.data, nil
  }
  
@@ -124,7 +139,7 @@
  func (r *Reader) treeBlock(address uint64, hash []byte) (*readerBlock, error) {
  	block, err := r.load(address, r.sealed)
  	if err != nil {
-@@ -261,9 +328,14 @@
+@@ -261,9 +341,14 @@
  	}
  	if len(hash) > 0 {
  		if !block.summed {
@@ -141,7 +156,7 @@
  			return nil, fmt.Errorf("APFS child hash mismatch")
  		}
  	}
-@@ -454,11 +526,11 @@
+@@ -454,11 +539,11 @@
  		var childHash []byte
  		if !physical {
  			if node.flags&nodeHashed != 0 {
@@ -155,7 +170,7 @@
  			}
  			child, err = r.mapping(r.omap, child, r.transaction)
  			if err != nil {
-@@ -846,6 +918,8 @@
+@@ -846,6 +931,8 @@
  		}
  	}
  	file.Mode = inodeMode(inode)
