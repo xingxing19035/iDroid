@@ -121,9 +121,9 @@
 
 ---
 
-## 4. 阶段 B2 进度:proMaxCodePatches 已完成 4 / 33
+## 4. 阶段 B2 进度:proMaxCodePatches 已完成 10 / 33
 
-### 4.1 第一批(已写入 cache.go 并经真实 prepare 验证)
+### 4.1 第一批(commit 0684709,经真实 prepare 验证)
 | # | 旧地址 | 新地址 | 改动 |
 |---|---|---|---|
 | 1 | 0x184301BB4 | **0x18426657C** | `AccelServer::renderer()` pacibsppc → `b Server::sw_renderer`(0x1845CCBBC) |
@@ -134,15 +134,38 @@
 验证:WSL 重建 fwprep-linux → `fwprep cache /mnt/e/idroid-work/cache-test`(cache-out 副本)
 → `progress 80 80` / `PREP_OK`,四处的指令字均已变为补丁字。
 
-### 4.2 剩余 29 处(按旧补丁语义逐一重定位)
-已核对到新符号的目标包括:`CA::OGL::Context::push_surface`(0x1842B37B8)、
-`-[NUDevice_iOS _newRendererWithOptions:error:]`(0x1BECD0CE4)、
-`+[CIContext(Internal) internalSWContextWithOptions:]`(0x1A518B470)、
-`-[SBHIconLibraryTableViewController _setupLibrary]`(0x1C4B77714)、
-`_rtPTPClockServer_registerClientInternal`(0x226C4AA80)、
-`_FigCapturePreloadShadersInternal`(0x1B074D944)、`_-[_FBSSnapshot ...]`(0x1A7B6...) 等。
-尚需逐条重写指令序列/常量池地址(PosterBoard 快照、layeredIconCache、AirPlay 5 处等
-依赖新缓存 ObjC 类对象、selector、常量地址);部分静态符号在新符号库中无名字,需按指令特征定位。
+### 4.1b 第二批(commit 4e63bf4,d003f77)
+| # | 旧地址 | 新地址 | 改动 |
+|---|---|---|---|
+| 5 | 0x18434F8C4 | **0x1842B3840** | `CA::OGL::Context::push_surface`(0x1842B37B8) 未命中分支: `mov x0,x21; mov x1,x20; bl Context::track_surface(0x18435899C,新 build 的 add_surface); b 0x1842B3878` |
+| 6 | 0x1A59AD2A8 | **0x1A51881C0** | `-[CIContext initWithOptions:]` GL 回退 `bl objc_msgSend$internalGLContextWithOptions:`(0x1A804EFB0)→ 同形 stub `internalSWContextWithOptions:`(0x1A804EFE0) |
+| 7 | 0x1A59AD100 | **0x1A5188018** | `tbz w0,#0, cold.2`("No supported back-end renderer is usable.") → nop;sum 与原补丁相同 |
+| 8 | 0x1B0929CE8 | **0x1B074E658** | `FigCapturePreloadShadersInternal_block_invoke_2` 中 `bl PrewarmThreadSafeSBPs` → nop |
+| 9 | 0x1C5B15168 | **0x1C4B77770** | `-[SBHIconLibraryTableViewController _setupLibrary]`: 类槽 0x1E1839DD0(Spotlight 引擎)→ 同页 0x1E1839DB0(SBHIconLibraryPredicateQueryEngine),仅改 ldr 偏移 `0x1F946E900`→`0xF946D900` |
+| 10 | 0x1B409055C | **0x1B35BB178** | `+[PUIImageOnDiskFormat defaultFormat]` 由 `b objc_msgSend$defaultATX` 改为 `b +[PUIImageOnDiskFormat png]`(0x1B3611510) |
+
+验证:`fwprep cache -patch-only /mnt/e/idroid-work/cache-test` → `PATCH_OK`,
+对 10 处指令字回读全部匹配(cache-test 中 1-4 已应用被跳过,5-10 新应用)。
+
+### 4.2 剩余 23 处(按旧补丁语义逐一重定位)
+已核对到新符号的目标包括:`-[NUDevice_iOS _newRendererWithOptions:error:]`(0x1BECD0CE4,
+旧 0x1BFA6F470)、`CA::OGL::Context::push_surface`(已做)、`+[CIContext ...]`(已做)、
+`-[SBHIconLibraryTableViewController _setupLibrary]`(已做)、`_rtPTPClockServer_registerClientInternal`(0x226C4AA80)、
+`_FigCapturePreloadShadersInternal`(已做)等。
+剩余:QuartzCore 扩展色域位(0x1843DA054)、WebCore PlatformCALayer contentsFormat(0x1A0687AC4)、
+PosterBoard posterPC 快照、`_FBSSnapshot` 广色域、PRSCodableImage / PFParallaxAssetResource /
+PFFigEncodeCVPixelBuffer x2 的 UTType/编解码常量、H264SW 间隙判断、WeatherUI x4、
+ChronoServices IconStore x2、SpringBoard SBCreateSnapshot x2、layeredIconCache、AirPlay x4。
+
+注意(新 build 的代码形态变化):
+- 外部符号调用统一走本 dylib 的 stub:`adrp x16; add x16; br x16`(直接跳真函数)或
+  `adrp x17; add x17; ldr x16,[x17]; braa x16,x17`(认证 GOT);`objc_msgSend` 选择器 stub 为
+  `adrp x1; add x1,sel; b objc_msgSend`。可用 `scripts/anno.py` 注解反汇编。
+- 导出常量(如 UTTypePNG)不再由 `adrp/add` 直接寻址,改为 `$lazyGOT` 槽 + loadHelper
+  (如 `_UTTypePNG$lazyGOT` 0x1E2F2A170、`_UTTypeHEIC$lazyGOT` 0x1E2F2A148,辅助函数返回页基址
+  0x1E2F2A000,再 `ldr [x8,#imm]`);其值在 cache-test 中解析为 0x1E0BDA790 / 0x1E0BDA8B8。
+- 部分导出函数不在本地符号库内(如 CMClockGetHostTimeClock),AirPlay 4 处需先解析
+  GOT/stub 或改用等效可定位调用。
 
 ---
 
