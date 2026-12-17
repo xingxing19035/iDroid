@@ -1,6 +1,9 @@
---- a/reader.go	2026-12-17 22:50:12.391884300 +0800
-+++ b/reader.go	2026-12-17 22:50:40.726502000 +0800
-@@ -15,6 +15,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Diagnostic-only patch: on sealed-tree child-hash mismatch, print the
+# parent record bytes and the computed digest (set IDROID_APFS_DEBUG=1).
+--- a/reader.go
++++ b/reader.go
+@@ -16,6 +16,7 @@
  	"fmt"
  	"io"
  	"io/fs"
@@ -8,41 +11,33 @@
  	"slices"
  	"sort"
  	"strings"
-@@ -227,6 +228,10 @@
+@@ -289,6 +290,10 @@
  	if err != nil {
  		return nil, err
  	}
 +	if os.Getenv("IDROID_APFS_DEBUG") != "" {
-+		fmt.Printf("apfsdbg: vol incompat=%#x sealed=%v roottreetype=%#x exttreetype=%#x rootoid=%#x omapoid=%#x\n",
-+			le.Uint64(volume[56:]), r.sealed, le.Uint32(volume[112:]), le.Uint32(volume[116:]), r.rootOID, le.Uint64(volume[128:]))
++		fmt.Printf("apfsdbg: vol incompat=%#x sealed=%v hashType=%d rootoid=%#x omapoid=%#x\n",
++			le.Uint64(volume[56:]), r.sealed, r.hashType, r.rootOID, le.Uint64(volume[128:]))
 +	}
  	return r, nil
  }
  
-@@ -266,6 +271,19 @@
- 			block.sum, block.summed = sha256.Sum256(block.data), true
+@@ -336,6 +341,11 @@
+ 			block.sumLen, block.summed = n, true
  		}
- 		if !bytes.Equal(hash, block.sum[:]) {
+ 		if len(hash) > block.sumLen || !bytes.Equal(hash, block.sum[:len(hash)]) {
 +			if os.Getenv("IDROID_APFS_DEBUG") != "" {
-+				tmp := append([]byte(nil), block.data...)
-+				for i := range 8 {
-+					tmp[i] = 0
-+				}
-+				fmt.Printf("apfsdbg: mismatch addr=%#x nodeflags=%#x level=%d hashlen=%d hash=%x\napfsdbg: sha_full=%x\napfsdbg: sha_nocksum=%x\napfsdbg: sha_after32=%x\napfsdbg: sha_after64=%x\n",
-+					address, le.Uint16(block.data[32:]), le.Uint16(block.data[34:]),
-+					len(hash), hash,
-+					block.sum[:],
-+					sha256.Sum256(tmp),
-+					sha256.Sum256(block.data[32:]),
-+					sha256.Sum256(block.data[64:]))
++				fmt.Printf("apfsdbg: mismatch addr=%#x hashType=%d nodeflags=%#x level=%d hashlen=%d hash=%x sumlen=%d sum=%x\n",
++					address, r.hashType, le.Uint16(block.data[32:]), le.Uint16(block.data[34:]),
++					len(hash), hash, block.sumLen, block.sum[:block.sumLen])
 +			}
  			return nil, fmt.Errorf("APFS child hash mismatch")
  		}
  	}
-@@ -461,6 +479,17 @@
+@@ -531,6 +541,17 @@
  				}
  				child += r.rootOID
- 				childHash = rec.value[8 : 8+sha256.Size]
+ 				childHash = rec.value[8 : 8+r.hashSize()]
 +				if os.Getenv("IDROID_APFS_DEBUG") != "" {
 +					vlen := len(rec.value)
 +					if vlen > 80 {

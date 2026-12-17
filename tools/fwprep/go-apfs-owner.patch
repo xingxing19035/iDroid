@@ -1,10 +1,86 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Local follow-up to github.com/blacktop/go-apfs v1.0.34 (Apache-2.0).
 # Expose APFS inode owner/group alongside mode for set-ID system files.
-
+# Honor the sealed volume's declared seal hash type (integrity metadata
+# object, im_hash_type) instead of hard-coding SHA-256; iOS 27 cryptex
+# images default to SHA-512/256, so child-hash verification failed.
 --- a/reader.go
 +++ b/reader.go
-@@ -144,6 +144,8 @@
+@@ -11,6 +11,7 @@
+ 	"cmp"
+ 	"compress/zlib"
+ 	"crypto/sha256"
++	"crypto/sha512"
+ 	"encoding/binary"
+ 	"fmt"
+ 	"io"
+@@ -95,6 +96,7 @@
+ 	root        uint64
+ 	extentRoot  uint64
+ 	sealed      bool // the volume sets APFS_INCOMPAT_SEALED_VOLUME
++	hashType    uint32
+ 	cache       *lru.Cache[uint64, *readerBlock]
+ }
+ 
+@@ -106,10 +108,56 @@
+ 	node        *readerNode
+ 	data        []byte
+ 	checksummed bool
+-	sum         [sha256.Size]byte
++	sum         [sha512.Size]byte
++	sumLen      int
+ 	summed      bool
+ }
+ 
++// Seal-hash algorithms from integrity_meta_phys_t.im_hash_type. Unknown or
++// zero types fall back to SHA-256, the historical default.
++const (
++	sealHashSHA256     = 1
++	sealHashSHA512Dep  = 2 // deprecated SHA-512/256
++	sealHashSHA384     = 3
++	sealHashSHA512     = 4
++	sealHashSHA512_256 = 5
++	sealHashSHA3_256   = 6 // unsupported: no dependency-free implementation
++	sealHashSHA3_384   = 7
++	sealHashSHA3_512   = 8
++)
++
++func sealDigestSize(hashType uint32) int {
++	switch hashType {
++	case sealHashSHA384, sealHashSHA3_384:
++		return 48
++	case sealHashSHA512, sealHashSHA3_512:
++		return 64
++	default:
++		return 32 // SHA-256, SHA-512/256 (both spellings), SHA3-256
++	}
++}
++
++// sealDigest computes the sealed-tree digest of a node block per the
++// volume's declared hash type.
++func sealDigest(hashType uint32, data []byte) ([]byte, int, error) {
++	switch hashType {
++	case sealHashSHA384:
++		s := sha512.Sum384(data)
++		return s[:], len(s), nil
++	case sealHashSHA512:
++		s := sha512.Sum512(data)
++		return s[:], len(s), nil
++	case sealHashSHA512_256, sealHashSHA512Dep:
++		s := sha512.Sum512_256(data)
++		return s[:], len(s), nil
++	case sealHashSHA3_256, sealHashSHA3_384, sealHashSHA3_512:
++		return nil, 0, fmt.Errorf("unsupported seal hash type %d", hashType)
++	default:
++		s := sha256.Sum256(data)
++		return s[:], len(s), nil
++	}
++}
++
+ type record struct{ key, value []byte }
+ 
+ func (r record) object() uint64 { return le.Uint64(r.key) & types.OBJ_ID_MASK }
+@@ -144,6 +192,8 @@
  	io.ReaderAt
  	Size int64
  	Mode fs.FileMode
@@ -13,7 +89,73 @@
  }
  
  // OpenReader opens the container held in the first size bytes of source, using
-@@ -846,6 +848,8 @@
+@@ -221,6 +271,20 @@
+ 	r.rootOID = le.Uint64(volume[136:])
+ 	r.extentRoot = le.Uint64(volume[1032:])
+ 	r.sealed = le.Uint64(volume[56:])&uint64(types.APFS_INCOMPAT_SEALED_VOLUME) != 0
++	// A sealed volume names its seal hash algorithm in its integrity metadata
++	// object; older volumes omit it and default to SHA-256.
++	r.hashType = sealHashSHA256
++	if r.sealed {
++		if imOid := le.Uint64(volume[1024:1032]); imOid != 0 {
++			if addr, merr := r.mapping(r.omap, imOid, r.transaction); merr == nil {
++				if im, berr := r.block(addr); berr == nil && len(im) >= 44 {
++					if t := le.Uint32(im[40:44]); t >= sealHashSHA256 && t <= sealHashSHA3_512 {
++						r.hashType = t
++					}
++				}
++			}
++		}
++	}
+ 	r.root, err = r.mapping(r.omap, r.rootOID, r.transaction)
+ 	if err != nil {
+ 		return nil, err
+@@ -251,9 +315,12 @@
+ 	return block.data, nil
+ }
+ 
++// hashSize returns the seal digest size in bytes for the volume's hash type.
++func (r *Reader) hashSize() int { return sealDigestSize(r.hashType) }
++
+ // treeBlock returns a file-system or file-extent tree node. On a sealed volume
+ // the node may be header-less instead of checksummed, and a non-empty hash
+-// must match its SHA-256.
++// must match the digest computed with the volume's seal hash type.
+ func (r *Reader) treeBlock(address uint64, hash []byte) (*readerBlock, error) {
+ 	block, err := r.load(address, r.sealed)
+ 	if err != nil {
+@@ -261,9 +328,14 @@
+ 	}
+ 	if len(hash) > 0 {
+ 		if !block.summed {
+-			block.sum, block.summed = sha256.Sum256(block.data), true
++			sum, n, derr := sealDigest(r.hashType, block.data)
++			if derr != nil {
++				return nil, derr
++			}
++			copy(block.sum[:], sum)
++			block.sumLen, block.summed = n, true
+ 		}
+-		if !bytes.Equal(hash, block.sum[:]) {
++		if len(hash) > block.sumLen || !bytes.Equal(hash, block.sum[:len(hash)]) {
+ 			return nil, fmt.Errorf("APFS child hash mismatch")
+ 		}
+ 	}
+@@ -454,11 +526,11 @@
+ 		var childHash []byte
+ 		if !physical {
+ 			if node.flags&nodeHashed != 0 {
+-				if len(rec.value) < 8+sha256.Size || child > ^uint64(0)-r.rootOID {
++				if len(rec.value) < 8+r.hashSize() || child > ^uint64(0)-r.rootOID {
+ 					return nil, fmt.Errorf("invalid sealed child")
+ 				}
+ 				child += r.rootOID
+-				childHash = rec.value[8 : 8+sha256.Size]
++				childHash = rec.value[8 : 8+r.hashSize()]
+ 			}
+ 			child, err = r.mapping(r.omap, child, r.transaction)
+ 			if err != nil {
+@@ -846,6 +918,8 @@
  		}
  	}
  	file.Mode = inodeMode(inode)
