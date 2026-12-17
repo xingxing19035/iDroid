@@ -831,6 +831,11 @@ var proMaxCodePatches = []codePatch{
 	// the ldr's offset changes (0xdd0 -> 0xdb0), the adrp already names the page.
 	// (Old cache: 0x1C5B15168, two words to another page's slot 0x1E181BD08.)
 	{addr: 0x1C4B77770, expect: []uint32{0xF946E900}, words: []uint32{0xF946D900}},
+	// PhotosUI: +[PUIImageOnDiskFormat defaultFormat]: use the framework's PNG format.
+	// The software compositor cannot display ASTC snapshots. This build's defaultFormat
+	// tail-calls defaultATX (b objc_msgSend$defaultATX); make it tail-call +png
+	// instead (0x1B3611510), as the old cache's did to its +png. (Old cache: 0x1B409055C.)
+	{addr: 0x1B35BB178, expect: []uint32{0x152A9166}, words: []uint32{0x140158E6}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
