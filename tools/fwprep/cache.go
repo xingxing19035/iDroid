@@ -977,6 +977,18 @@ var proMaxCodePatches = []codePatch{
 		words: []uint32{0x910103E0}},
 	{addr: 0x226C4AA08, sum: "e309a640a52cf7e2aeb51f0af89caaf091e429e9972b76ee5f5a5fdc7075b9d8",
 		words: []uint32{0x9453C34A}},
+	// PFFigEncodeCVPixelBufferToData and ...ToURL (PhotosFormats, 24B156 x1): the layer
+	// stack's matte and background are encoded as HEIF with the 'hvc1' codec, which fails
+	// here (-12782, "Failed to write layer stack contents to file"). Both functions load
+	// the same constant CFString-like codec object at 0x1E5B04EB8 (payload 'hvc1') and
+	// put it in the destination options; use the 'jpeg' codec object at 0x1E56A43A8 (the
+	// one the hasSuffix: checks in this subcache use) instead: adrp x8, 0x1E56A4000;
+	// add x8, x8, #0x3a8. (Old cache: 0x1B41B2820 / 0x1B41B2640, add x8,x8,#0x800 ->
+	// #0x7a0 on the same dylddata page.)
+	{addr: 0x1B36D8AB8, sum: "5abc6547227bdccc1e4e9affcd8e1f9b2576c92f25e2db7b4fd35c9689860afe",
+		words: []uint32{0x9018FE68, 0x910EA108}},
+	{addr: 0x1B36D8C98, sum: "5abc6547227bdccc1e4e9affcd8e1f9b2576c92f25e2db7b4fd35c9689860afe",
+		words: []uint32{0x9018FE68, 0x910EA108}},
 	// H264SW (24B156 x1): a non-reference B picture can repeat the preceding reference's
 	// frame_num in some streams. With gaps enabled, treating that as a full wrap fills the
 	// reference list with missing pictures and turns subsequent frames green (#2139).
