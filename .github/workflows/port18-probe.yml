@@ -1,0 +1,94 @@
+# Port18 Stage B probe (manual trigger).
+#
+# Extracts only the dyld shared cache directory from the 27.2.1 (24B156)
+# cryptex and prints, for every cache file, its name, size, dyld magic and
+# header uuid — the naming scheme changed for the arm64e.x1 caches
+# (observed: dyld_shared_cache_arm64e_x1.51), and cache.go needs the real
+# names before its file matching and uuid lookup can be adapted.
+
+name: Port18 Probe
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/72981b11-802f-4be1-8345-01eecd9908fe/iPhone19,2,iPhone19,3,iPhone19,7_27.2.1_24B156_Restore.ipsw
+      CRYPTEX_MEMBER: 141-68931-116.dmg.aea
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: Install C compiler (CGO, needed by lzfse-cgo)
+        run: sudo apt-get update && sudo apt-get install -y gcc
+
+      - name: Build fwprep (via with-apfs.sh, applies the go-apfs patch)
+        run: |
+          cd tools/fwprep
+          CGO_ENABLED=1 ./with-apfs.sh build -o "$GITHUB_WORKSPACE/fwprep" .
+          test -f "$GITHUB_WORKSPACE/fwprep"
+
+      - name: Fetch cryptex member from Apple CDN (Range, no full IPSW)
+        run: |
+          python3 tools/extract_ipsw_member.py "$IPSW_URL" "$CRYPTEX_MEMBER" cryptex.aea
+
+      - name: Decrypt cryptex (AEA)
+        run: |
+          ./fwprep decrypt cryptex.aea cryptex.dmg
+          ls -la cryptex.dmg
+
+      - name: Extract the dyld cache directory only
+        run: |
+          ./fwprep extract cryptex.dmg cache-out "System/Library/Caches/com.apple.dyld" || {
+            rm -rf cache-out
+            ./fwprep extract cryptex.dmg cache-out
+          }
+          du -sh cache-out
+
+      - name: List cache files and headers
+        run: |
+          python3 - <<'EOF' | tee probe.txt
+          import os, uuid as U
+
+          roots = []
+          for root, dirs, files in os.walk('cache-out'):
+              if os.path.basename(root) == 'com.apple.dyld':
+                  roots.append(root)
+          print('FOUND_DIRS:', roots)
+
+          for d in roots:
+              print('== DIR', d)
+              for n in sorted(os.listdir(d)):
+                  p = os.path.join(d, n)
+                  if not os.path.isfile(p):
+                      continue
+                  sz = os.path.getsize(p)
+                  with open(p, 'rb') as f:
+                      h = f.read(0x100)
+                  magic = h[:16].split(b'\x00')[0].decode('ascii', 'replace')
+                  raw = h[0x58:0x68]
+                  try:
+                      u = str(U.UUID(bytes_le=raw)).upper()
+                  except Exception:
+                      u = raw.hex()
+                  # dyld_cache_header: mappingOffset@0x10, mappingCount@0x14,
+                  # imagesOffsetOld@0x18, imagesCountOld@0x1c, dyldBaseAddress@0x20
+                  import struct
+                  mo, mc = struct.unpack_from('<II', h, 0x10)
+                  base = struct.unpack_from('<Q', h, 0x20)[0]
+                  print(f'{n:64s} {sz:12d} magic=[{magic}] uuid={u} mapOff={mo:#x} mapCnt={mc} base={base:#x}')
+          EOF
+
+      - name: Upload probe results
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-results
+          path: probe.txt
+          if-no-files-found: warn
