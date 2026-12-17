@@ -57,6 +57,31 @@ jobs:
         run: |
           ./fwprep ls cryptex.dmg | head -40
 
+      - name: Debug sealed-tree hashes (diagnostic build)
+        continue-on-error: true
+        run: |
+          # Build fwprep against a copy of go-apfs that additionally carries
+          # go-apfs-debug.patch: on child-hash mismatch it prints the parent
+          # record bytes and several candidate SHA-256 digests of the child
+          # block (full, checksum-zeroed, after-header), so the hash scheme
+          # of the 27.2.1 sealed volume can be identified offline.
+          module=$(cd tools/fwprep && go mod download github.com/blacktop/go-apfs && go list -m -f '{{.Dir}}' github.com/blacktop/go-apfs)
+          rm -rf dbg-apfs dbg-fwprep
+          cp -R "$module" dbg-apfs
+          chmod -R u+w dbg-apfs
+          patch -s -f -F 0 -d dbg-apfs -p1 < tools/fwprep/go-apfs.patch
+          test -f tools/fwprep/go-apfs-owner.patch && \
+            patch -s -f -F 0 -d dbg-apfs -p1 < tools/fwprep/go-apfs-owner.patch
+          patch -s -f -F 0 -d dbg-apfs -p1 < tools/fwprep/go-apfs-debug.patch
+          mkdir dbg-fwprep
+          cp tools/fwprep/*.go tools/fwprep/go.mod tools/fwprep/go.sum dbg-fwprep/
+          cp -R tools/fwprep/aea dbg-fwprep/
+          cd dbg-fwprep
+          go mod edit -replace="github.com/blacktop/go-apfs=../dbg-apfs"
+          CGO_ENABLED=1 go build -o ../fwprepdbg .
+          cd ..
+          IDROID_APFS_DEBUG=1 ./fwprepdbg ls cryptex.dmg 2>&1 | head -60
+
       - name: Extract dyld shared cache
         run: |
           ./fwprep extract cryptex.dmg cache-out "System/Library/dyld" || \

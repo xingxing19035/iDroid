@@ -1,0 +1,59 @@
+--- a/reader.go	2026-12-17 22:50:12.391884300 +0800
++++ b/reader.go	2026-12-17 22:50:40.726502000 +0800
+@@ -15,6 +15,7 @@
+ 	"fmt"
+ 	"io"
+ 	"io/fs"
++	"os"
+ 	"slices"
+ 	"sort"
+ 	"strings"
+@@ -227,6 +228,10 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if os.Getenv("IDROID_APFS_DEBUG") != "" {
++		fmt.Printf("apfsdbg: vol incompat=%#x sealed=%v roottreetype=%#x exttreetype=%#x rootoid=%#x omapoid=%#x\n",
++			le.Uint64(volume[56:]), r.sealed, le.Uint32(volume[112:]), le.Uint32(volume[116:]), r.rootOID, le.Uint64(volume[128:]))
++	}
+ 	return r, nil
+ }
+ 
+@@ -266,6 +271,19 @@
+ 			block.sum, block.summed = sha256.Sum256(block.data), true
+ 		}
+ 		if !bytes.Equal(hash, block.sum[:]) {
++			if os.Getenv("IDROID_APFS_DEBUG") != "" {
++				tmp := append([]byte(nil), block.data...)
++				for i := range 8 {
++					tmp[i] = 0
++				}
++				fmt.Printf("apfsdbg: mismatch addr=%#x nodeflags=%#x level=%d hashlen=%d hash=%x\napfsdbg: sha_full=%x\napfsdbg: sha_nocksum=%x\napfsdbg: sha_after32=%x\napfsdbg: sha_after64=%x\n",
++					address, le.Uint16(block.data[32:]), le.Uint16(block.data[34:]),
++					len(hash), hash,
++					block.sum[:],
++					sha256.Sum256(tmp),
++					sha256.Sum256(block.data[32:]),
++					sha256.Sum256(block.data[64:]))
++			}
+ 			return nil, fmt.Errorf("APFS child hash mismatch")
+ 		}
+ 	}
+@@ -461,6 +479,17 @@
+ 				}
+ 				child += r.rootOID
+ 				childHash = rec.value[8 : 8+sha256.Size]
++				if os.Getenv("IDROID_APFS_DEBUG") != "" {
++					vlen := len(rec.value)
++					if vlen > 80 {
++						vlen = 80
++					}
++					fmt.Printf("apfsdbg: parent@%#x flags=%#x level=%d depth=%d rec=%d valuelen=%d value=%x\n",
++						address, node.flags, node.level, depth, i, len(rec.value), rec.value[:vlen])
++				}
++			}
++			if os.Getenv("IDROID_APFS_DEBUG") != "" && depth == 0 {
++				fmt.Printf("apfsdbg: root@%#x flags=%#x level=%d records=%d\n", address, node.flags, node.level, len(node.records))
+ 			}
+ 			child, err = r.mapping(r.omap, child, r.transaction)
+ 			if err != nil {
