@@ -768,10 +768,36 @@ var macCodePatches = []codePatch{
 // subcache (.01-.79) has a uuid of its own; the main file's identifies the set.
 const proMaxCacheUUID = "5d69d3ebd9643dc990f55c3e0a5d6a7b"
 
-// The arm64e.x1 cache's own patches. Every address in the list below was
-// authored against the arm64e cache, so none of them applies here; until the
-// new ones are authored the cache is prepared without code patches.
-var proMaxCodePatches = []codePatch{}
+// The arm64e.x1 cache's own patches, re-authored against the 24B156 iPhone19,3
+// cache (arm64e.x1 code differs: pacibsp/paciasp become pacibsppc/paciasppc,
+// retaa becomes retabsppc/retabsppcr, pointer adds may be addpt/subpt). First
+// batch: the window-server software renderer redirect and the Metal-free
+// boot fixes that do not depend on constant-pool addresses of the old cache.
+var proMaxCodePatches = []codePatch{
+	// QuartzCore CA::WindowServer::AccelServer::renderer() (24B156 x1). No Metal
+	// device exists, so the server renders in software: renderer() becomes a
+	// jump to CA::WindowServer::Server::sw_renderer() (0x1845CCBBC), the CPU
+	// renderer every server carries; render_update/render_surface take whatever
+	// renderer() returns. (Old cache: 0x184301BB4 -> 0x1846713D8.)
+	{addr: 0x18426657C, expect: []uint32{0xDAC1A7FE}, words: []uint32{branch(0x18426657C, 0x1845CCBBC)}},
+	// QuartzCore query_displays: starts a five-second retry budget before the
+	// first synchronous CASGetDisplays (add x21, x0, x19 = now + 5 s). Give the
+	// loop 40 s: add x21, x19, x0, lsl #3. The old cache had the same word
+	// (0x8B130015) at 0x1843D6800 and the same replacement.
+	{addr: 0x184339744, sum: "8b3b581f56412ca9ec38b6012a149fedef4e60d9e607670a29d4c888a4babdca", words: []uint32{0x8B000E75}},
+	// CAMetalContextCreate() waits 30 s for an IOAcceleratorES service without
+	// a GPU: return NULL at once (mov x0, #0; ret).
+	{addr: 0x184614BFC, sum: "f184997d8d31ed2f4c5a5fe6b7583123a81f327384fef3e1d5560900fffea52a", words: []uint32{0xD2800000, 0xD65F03C0}},
+	// PencilKit +[PKMetalResourceHandler sharedResourceHandlerWithDevice:]
+	// makes a handler even for a nil device, and its block then builds compute
+	// pipelines from a nil device (Metal aborts "computeFunction must not be
+	// nil"): every app that shows PencilKit's canvas dies (Preview markup in
+	// Files). objc_direct: x0 is the class and x1 the device. Its pacibsppc
+	// becomes cbz x1 to -[PKSelectionView editingInteractionConfiguration]
+	// (0x1C9D74820, mov x0, #0; ret): no device, no handler; a device goes on
+	// as before. (Old cache: 0x1CADFADFC -> 0x1CAE33654.)
+	{addr: 0x1C9D3CD0C, expect: []uint32{0xDAC1A7FE}, words: []uint32{cbz64(0x1C9D3CD0C, 1, 0x1C9D74820)}},
+}
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.

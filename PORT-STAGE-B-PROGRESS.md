@@ -87,7 +87,72 @@
 
 ---
 
-## 3. 阶段 C(未动,决定性门槛)
+## 3. 阶段 B 本地执行链路(2026-12-18 打通)
 
-`kernel/isa_compat.cpp` 需新增 arm64e.x1 的 CPA2 (`addpt`/`subpt`) 指令仿真
-+ 虚拟 MTE 标签机制。与阶段 B 并行可做;需要 arm64 设备验证。
+### 3.1 下载损坏与修复
+- 首轮本地 AEA CRC32 `0xf0620e5a`,而 IPSW ZIP 中央目录记录的成员
+  `141-68931-116.dmg.aea` CRC32 为 `0x75ff91bd` → 文件损坏(WARP 断连续传所致)。
+- `scripts/refetch_cryptex.py`(E:/)8MB 分块重试重下,CRC 校验通过
+  (`cryptex_24B156_fix.aea`,2,415,919,104 字节)。
+
+### 3.2 解密 + 提取(本地完成)
+- WSL 内 `fwprep-linux decrypt` 成功 → `cache-work/cryptex.dmg`(6.2GB)
+- `fwprep-linux extract ... "System/Library/Caches/com.apple.dyld"` →
+  `cache-work/cache-out`,**82 个文件 / 6.9GB**,主文件头部 UUID
+  `5d69d3ebd9643dc990f55c3e0a5d6a7b` 与 `proMaxCacheUUID` 一致。
+
+### 3.3 新缓存结构实证
+- 每个子缓存自带 1 条 mapping(头 0x10/0x14,`fileOff=0`)→ `vmaddr - map.addr` 即文件偏移;
+  另有 0x138 的 56 字节 slide mapping 表(fwprep 用)。
+- `.symbols` 文件是**完整的本地符号库**:头 0x48 `localSymbolsOffset=0x4000`,
+  内含 `dyld_cache_local_symbols_info`(nlistOffset 0x12a50 / 16,217,061 条 nlist_64,
+  strings 949MB,4771 个 dso 分组)。可离线按名字查到任意函数/方法地址。
+- 头部 UUID 字节序与 cache.go 约定一致。
+
+### 3.4 新 ISA 解码工具(`scripts/dcache.py` + `scripts/arm64x1.py`,E:/)
+- Capstone 5.0.7 不能解码 arm64e.x1 新指令;已按 LLVM `AArch64InstrFormats.td`
+  补充解码:
+  - FEAT_PAuth_LR(v9.5):`paciasppc/pacibsppc/pacnbiasppc/pacnbibsppc`,
+    `autiasppc/autibsppc #imm`,`retaasppc/retabsppc #imm`,
+    `autiasppcr/autibsppcr Xn`,`retaasppcr/retabsppcr Xn`,`pacia/autia171615`,`pacm`
+  - FEAT_CPA:`addpt/subpt Rd,Rn,Rm,lsl #0..7`,`maddpt/msubpt Rd,Rn,Rm,Ra`
+- 函数入口为 `pacibsppc`(0xDAC1A7FE),返回为 `retabsppc/retabsppcr`(带签名位置偏移)。
+- LLVM 参考源码在 `E:/idroid-work/llvm-src`(稀疏检出 AArch64 目标与 MC 测试)。
+
+---
+
+## 4. 阶段 B2 进度:proMaxCodePatches 已完成 4 / 33
+
+### 4.1 第一批(已写入 cache.go 并经真实 prepare 验证)
+| # | 旧地址 | 新地址 | 改动 |
+|---|---|---|---|
+| 1 | 0x184301BB4 | **0x18426657C** | `AccelServer::renderer()` pacibsppc → `b Server::sw_renderer`(0x1845CCBBC) |
+| 2 | 0x1843D6800 | **0x184339744** | `query_displays` `add x21,x0,x19`(5s)→ `add x21,x19,x0,lsl #3`(字 0x8B000E75,与原补丁同字同 sum) |
+| 3 | 0x1846BA540 | **0x184614BFC** | `CAMetalContextCreate` → `mov x0,#0; ret` |
+| 4 | 0x1CADFADFC | **0x1C9D3CD0C** | `+[PKMetalResourceHandler sharedResourceHandlerWithDevice:]` pacibsppc → `cbz x1, -[PKSelectionView editingInteractionConfiguration]`(0x1C9D74820) |
+
+验证:WSL 重建 fwprep-linux → `fwprep cache /mnt/e/idroid-work/cache-test`(cache-out 副本)
+→ `progress 80 80` / `PREP_OK`,四处的指令字均已变为补丁字。
+
+### 4.2 剩余 29 处(按旧补丁语义逐一重定位)
+已核对到新符号的目标包括:`CA::OGL::Context::push_surface`(0x1842B37B8)、
+`-[NUDevice_iOS _newRendererWithOptions:error:]`(0x1BECD0CE4)、
+`+[CIContext(Internal) internalSWContextWithOptions:]`(0x1A518B470)、
+`-[SBHIconLibraryTableViewController _setupLibrary]`(0x1C4B77714)、
+`_rtPTPClockServer_registerClientInternal`(0x226C4AA80)、
+`_FigCapturePreloadShadersInternal`(0x1B074D944)、`_-[_FBSSnapshot ...]`(0x1A7B6...) 等。
+尚需逐条重写指令序列/常量池地址(PosterBoard 快照、layeredIconCache、AirPlay 5 处等
+依赖新缓存 ObjC 类对象、selector、常量地址);部分静态符号在新符号库中无名字,需按指令特征定位。
+
+---
+
+## 5. 阶段 C(未动,决定性门槛)
+
+`kernel/isa_compat.cpp` 需新增 arm64e.x1 的:
+- `pacibsppc/paciasppc`(LR 签名,modifier=SP+PC)与 `retabsppc/retabsppcr`(带签名地址检查的返回)、
+  `autiasppc(r)` 等 FEAT_PAuth_LR 指令仿真(host 为 ARMv8.7-A,无 v9.5 扩展,执行即 SIGILL);
+- `addpt/subpt/maddpt/msubpt`(FEAT_CPA:结果顶字节与基址顶字节不同则投毒);
+- 虚拟 MTE 标签机制(MIE)。
+- 另外 `tools/fwprep/cache.go` 的 `plainPauth`/`rewriteCode` 也需覆盖 x1 的新 PAC 指令
+  (在无 PAuth 的 host 上把 pacibsppc 等改写为等价普通形式)。
+与阶段 B 并行可做;需要 arm64 设备验证。
