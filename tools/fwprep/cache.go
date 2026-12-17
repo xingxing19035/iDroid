@@ -761,17 +761,43 @@ var macCodePatches = []codePatch{
 	{addr: 0x181E8C00C, expect: []uint32{0x39556108}, words: []uint32{0x52800008}},
 }
 
+// The iPhone 18 Pro Max (iPhone19,3) cache: iOS 27.2.1 (24B156), the first
+// arm64e.x1 firmware. Its main file is dyld_shared_cache_arm64e_x1 and this is
+// the uuid in its header (offset 0x58); every subcache (.01-.79) has a uuid of
+// its own, so the main file's is the one that identifies the cache.
+const proMaxCacheUUID = "ebd3695d64d9c93d90f55c3e0a5d6a7b"
+
+// The arm64e.x1 cache's own patches. Every address in the list below was
+// authored against the arm64e cache, so none of them applies here; until the
+// new ones are authored the cache is prepared without code patches.
+var proMaxCodePatches = []codePatch{}
+
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
 	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
+	proMaxCacheUUID:                    proMaxCodePatches,
 }
 
 // Caches whose own patches are CPU-only GPU disables that ikernel restores when a GPU is
 // present (via idroid-restore / idroid-restore-apps).
 var restoreForGPUByCache = map[string]bool{
 	"5d2c3c24243038ad87c8de1e45cab89c": true,
+}
+
+// mainCacheFile returns the main cache file in dir: the one whose header
+// carries the uuid the patch list is chosen by. Up to arm64e it is named
+// dyld_shared_cache_arm64e; the arm64e.x1 caches of iOS 27 (A20) add _x1:
+// dyld_shared_cache_arm64e_x1, with numbered subcaches beside it.
+func mainCacheFile(dir string) string {
+	for _, name := range []string{"dyld_shared_cache_arm64e", "dyld_shared_cache_arm64e_x1"} {
+		p := filepath.Join(dir, name)
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+			return p
+		}
+	}
+	return ""
 }
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
@@ -785,7 +811,11 @@ func selectCodePatches(dir string) {
 	replaced.Lock()
 	replaced.uuid, replaced.words = "", map[uint64]uint32{}
 	replaced.Unlock()
-	f, err := os.Open(filepath.Join(dir, "dyld_shared_cache_arm64e"))
+	main := mainCacheFile(dir)
+	if main == "" {
+		return
+	}
+	f, err := os.Open(main)
 	if err != nil {
 		return
 	}
@@ -944,7 +974,10 @@ const alwaysFile = "idroid-always"
 // Also runs on an existing install from fwprep job. Only read the
 // subcaches the overlay uses, and never rebase or modify them.
 func saveCPUOverlay(dir string) error {
-	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	main := mainCacheFile(dir)
+	if main == "" {
+		return nil
+	}
 	f, err := os.Open(main)
 	if os.IsNotExist(err) {
 		return nil
@@ -1314,7 +1347,7 @@ func patchCache(dir string) error {
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
-	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
+	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
 	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time
 )
 
@@ -1330,7 +1363,7 @@ func refreshCachePatches(root string) error {
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
 		"System/Library/Caches/com.apple.dyld"} {
 		d := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+		if mainCacheFile(d) != "" {
 			dir = d
 			break
 		}
@@ -1377,7 +1410,7 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
 		"System/Library/Caches/com.apple.dyld"} {
 		d := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+		if mainCacheFile(d) != "" {
 			dir = d
 			break
 		}
@@ -1395,7 +1428,7 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 	}
 	fmt.Printf("this processor's cores do not agree on PACGA (%s): ikernel computes it for the shared cache\n",
 		describeCores(codes))
-	at, err := imageAddresses(filepath.Join(dir, "dyld_shared_cache_arm64e"), pacgaImages)
+	at, err := imageAddresses(mainCacheFile(dir), pacgaImages)
 	if err != nil {
 		return err
 	}
@@ -1475,7 +1508,7 @@ func refreshMacCachePatches(root string) error {
 		"System/Library/dyld",
 	} {
 		cand := filepath.Join(root, rel)
-		if _, err := os.Stat(filepath.Join(cand, "dyld_shared_cache_arm64e")); err == nil {
+		if mainCacheFile(cand) != "" {
 			dir = cand
 			break
 		}
@@ -1502,8 +1535,9 @@ func refreshMacCachePatches(root string) error {
 // cloneCache puts the firmware's cache files from src into dir, as clones where the file
 // system has them (APFS: only the blocks the preparation changes take space), for
 // prepareCache to prepare: the main file and its subcaches, not the symbols, the atlas or
-// what other tools leave beside them (ipsw's .a2s).
-var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(\.[0-9]+(\.dyld[a-z]+)?)?$`)
+// what other tools leave beside them (ipsw's .a2s). The arm64e.x1 caches add
+// _x1 to the name (dyld_shared_cache_arm64e_x1, .01 ... .79).
+var cacheFileName = regexp.MustCompile(`^dyld_shared_cache_arm64e(_x1)?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
 
 func cloneCache(src, dir string) error {
 	all, err := filepath.Glob(filepath.Join(src, "dyld_shared_cache_arm64e*"))

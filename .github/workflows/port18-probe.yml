@@ -79,7 +79,15 @@ jobs:
                       print(f'{rel:52s} {sz:12d} [{magic[:20]}] head={h[:16].hex()}')
           EOF
 
+      - name: Prepare cache (prepareCache on the arm64e.x1 cache)
+        id: prepare
+        run: |
+          set -o pipefail
+          ( time ./fwprep cache cache-out ) 2>&1 | tail -40
+          echo "PREPARE_EXIT=0"
+
       - name: Upload probe results
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: probe-results
