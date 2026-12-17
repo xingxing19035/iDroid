@@ -46,13 +46,30 @@ type firmwareSet struct {
 
 const (
 	phoneDevice = "iPhone14,7"
-	macDevice   = "MacBookAir10,1"
+	// iPhone 18 Pro Max (V64AP, A20 Pro). Firmware parameters were read from the
+	// iOS 27.2.1 / 24B156 IPSW ZIP directory (member sizes), not guessed.
+	proMaxDevice = "iPhone19,3"
+	macDevice    = "MacBookAir10,1"
+)
+
+// iPhone19,3 / iOS 27.2.1 (24B156). The IPSW is shared by iPhone19,2/19,3/19,7.
+// Its layout matches the phone's: an OS cryptex holds the shared cache.
+const (
+	proMaxIPSWSize     int64  = 13722853603
+	proMaxSystemImage  string = "141-68953-112.dmg.aea"
+	proMaxSystemSize   uint64 = 9529458688
+	proMaxCryptexImage string = "141-68931-116.dmg.aea"
+	proMaxCryptexSize  uint64 = 2415919104
+	proMaxDeviceTree   string = "DeviceTree.v64ap.im4p"
+	// The ZIP stores 69166 bytes (Device.java checks that); fwprep checks 69192 after inflation.
+	proMaxDeviceTreeSize uint64 = 69192
 )
 
 // The firmwares install knows, by device. Device.java lists the same IPSW members.
 var firmwares = map[string]firmwareSet{
-	phoneDevice: {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, "", 0, deviceTree, deviceTreeSize},
-	"Watch7,1":  {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "", 0, "DeviceTree.n207sap.im4p", 39613},
+	phoneDevice:  {ipswSize, systemImage, systemSize, cryptexImage, cryptexSize, "", 0, deviceTree, deviceTreeSize},
+	proMaxDevice: {proMaxIPSWSize, proMaxSystemImage, proMaxSystemSize, proMaxCryptexImage, proMaxCryptexSize, "", 0, proMaxDeviceTree, proMaxDeviceTreeSize},
+	"Watch7,1":   {5578255034, "141-08453-168.dmg.aea", 5033164800, "", 0, "", 0, "DeviceTree.n207sap.im4p", 39613},
 	// MacBook Air (M1): macOS 27.2.1 (26B131).
 	macDevice: {25595954706, "141-12228-174.dmg.aea", 11274289152, "141-12293-176.dmg.aea", 2415919104, "141-12233-179.dmg", 54525952, "DeviceTree.j313ap.im4p", 43208},
 	// iPad mini (6th generation), Wi-Fi: iPadOS 27.2.1 (24B156), laid out as the phone's.

@@ -24,6 +24,21 @@ enum Device {
             new long[] {51588L, 2415919104L, 8388608000L},
             new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
             50_000_000_000L, 1170f / 2532f, 1170),
+    /**
+     * iPhone 18 Pro Max (iPhone19,3, V64AP / A20 Pro), iOS 27.2.1 (24B156).
+     * Firmware parameters read from the IPSW ZIP directory. NOTE: this device is arm64e.x1
+     * (CPA2 / MTE); ikernel's isa_compat has no handlers for it yet, so it will not boot
+     * until the C phase of the port. Kept here so the installer data is in one place.
+     */
+    PROMAX("iPhone19,3", "iPhone 18 Pro Max", "iPhone", "iOS", "27.2.1", "24B156", "promax",
+            "https://updates.cdn-apple.com/2026FallFCS/72981b11-802f-4be1-8345-01eecd9908fe/"
+                    + "iPhone19,2,iPhone19,3,iPhone19,7_27.2.1_24B156_Restore.ipsw",
+            13722853603L,
+            new String[] {"Firmware/all_flash/DeviceTree.v64ap.im4p", "141-68931-116.dmg.aea", "141-68953-112.dmg.aea"},
+            // The ZIP stores 69166 bytes for the tree; fwprep checks 69192 after inflation.
+            new long[] {69166L, 2415919104L, 9529458688L},
+            new long[] {14_487_942_246L, 6_388_701_698L, 10_000_000L, 10_000_000L, 300_000_000L},
+            50_000_000_000L, 1320f / 2868f, 1320),
     /** Apple Watch Series 9, 41 mm. Its firmware has no OS cryptex: the shared cache is on the System volume. */
     WATCH("Watch7,1", "Apple Watch Series 9", "Apple Watch", "watchOS", "27.2", "24S118", "watch",
             "https://updates.cdn-apple.com/2026FallFCS/fullrestores/142-48899/8300757E-0764-4393-ACB8-F3B486BF7D19/"
@@ -135,7 +150,7 @@ enum Device {
      * from the nearest to it to the furthest.
      */
     static Device[] listed() {
-        return new Device[] {PHONE, PAD, MAC, WATCH};
+        return new Device[] {PHONE, PROMAX, PAD, MAC, WATCH};
     }
 
     /** Whether this device's firmware is installed (Kernel.hasFirmware, for any device; makes no directory). */

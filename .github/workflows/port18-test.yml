@@ -1,0 +1,78 @@
+# Port18 Stage A validation (manual trigger).
+#
+# Validates the iPhone19,3 (iPhone 18 Pro Max) firmware integration end-to-end
+# on a real arm64 Linux host:
+#   1. builds fwprep (Go + CGO/lzfse) the same way the APK build does;
+#   2. fetches only the cryptex member of the 27.2.1 (24B156) IPSW from Apple's
+#      CDN via HTTP Range requests (no full 13.7 GB download);
+#   3. decrypts it through fwprep (AEA, key fetched from Apple's key server);
+#   4. extracts the dyld shared cache out of the cryptex volume;
+#   5. reads the cache UUID at offset 0x58 — the datum cache.go's
+#      selectCodePatches needs before any new-SoC patches can be authored.
+#
+# Everything here is read-only with respect to Apple's servers: the IPSW is a
+# public, Apple-signed download.
+
+name: Port18 Stage A
+
+on:
+  workflow_dispatch:
+
+jobs:
+  stage-a:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    env:
+      IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/72981b11-802f-4be1-8345-01eecd9908fe/iPhone19,2,iPhone19,3,iPhone19,7_27.2.1_24B156_Restore.ipsw
+      CRYPTEX_MEMBER: 141-68931-116.dmg.aea
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - name: Install C compiler (CGO, needed by lzfse-cgo)
+        run: sudo apt-get update && sudo apt-get install -y gcc
+
+      - name: Build fwprep
+        run: |
+          cd tools/fwprep
+          go build -o "$GITHUB_WORKSPACE/fwprep" .
+
+      - name: Fetch cryptex member from Apple CDN (Range, no full IPSW)
+        run: |
+          python3 tools/extract_ipsw_member.py "$IPSW_URL" "$CRYPTEX_MEMBER" cryptex.aea
+          ls -la cryptex.aea
+
+      - name: Decrypt cryptex (AEA)
+        run: |
+          ./fwprep decrypt cryptex.aea cryptex.dmg
+          ls -la cryptex.dmg
+
+      - name: Extract dyld shared cache
+        run: |
+          ./fwprep extract cryptex.dmg cache-out "System/Library/dyld" || \
+            ./fwprep extract cryptex.dmg cache-out
+          find cache-out -maxdepth 3 | head -20
+
+      - name: Read cache UUID (offset 0x58)
+        run: |
+          CACHE=$(find cache-out -name 'dyld_shared_cache_arm64e*' ! -name '*.01' ! -name '*.02' | head -1)
+          echo "cache file: $CACHE"
+          python3 - "$CACHE" <<'EOF' | tee uuid.txt
+          import sys, uuid as u
+          with open(sys.argv[1], 'rb') as f:
+              f.seek(0x58)
+              raw = f.read(16)
+          print('cacheUUID:', str(u.UUID(bytes_le=raw)).upper())
+          print('magic:', raw[:8].hex())
+          EOF
+          cat uuid.txt
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-a-results
+          path: uuid.txt
+          if-no-files-found: warn
