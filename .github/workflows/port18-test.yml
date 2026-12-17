@@ -82,6 +82,15 @@ jobs:
           cd ..
           IDROID_APFS_DEBUG=1 ./fwprepdbg ls cryptex.dmg 2>&1 | head -60
 
+      - name: Upload APFS debug artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apfs-debug
+          path: |
+            mismatch-*.bin
+          if-no-files-found: ignore
+
       - name: Extract dyld shared cache
         run: |
           ./fwprep extract cryptex.dmg cache-out "System/Library/dyld" || \

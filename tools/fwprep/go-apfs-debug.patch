@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Diagnostic-only patch: on sealed-tree child-hash mismatch, print the
-# parent record bytes and the computed digest (set IDROID_APFS_DEBUG=1).
+# parent record bytes, candidate digests, alternate omap mappings and
+# dump the child block (set IDROID_APFS_DEBUG=1).
 --- a/reader.go
 +++ b/reader.go
 @@ -16,6 +16,7 @@
@@ -11,30 +12,60 @@
  	"slices"
  	"sort"
  	"strings"
-@@ -289,6 +290,10 @@
+@@ -274,21 +275,31 @@
+ 	// A sealed volume names its seal hash algorithm in its integrity metadata
+ 	// object; older volumes omit it and default to SHA-256.
+ 	r.hashType = sealHashSHA256
++	var imdbg string
+ 	if r.sealed {
+-		if imOid := le.Uint64(volume[1024:1032]); imOid != 0 {
+-			if addr, merr := r.mapping(r.omap, imOid, r.transaction); merr == nil {
+-				if im, berr := r.block(addr); berr == nil && len(im) >= 44 {
+-					if t := le.Uint32(im[40:44]); t >= sealHashSHA256 && t <= sealHashSHA3_512 {
+-						r.hashType = t
+-					}
+-				}
++		imOid := le.Uint64(volume[1024:1032])
++		if imOid == 0 {
++			imdbg = "imoid=0"
++		} else if imAddr, merr := r.mapping(r.omap, imOid, r.transaction); merr != nil {
++			imdbg = fmt.Sprintf("imoid=%#x maperr=%v", imOid, merr)
++		} else if im, berr := r.block(imAddr); berr != nil || len(im) < 48 {
++			imdbg = fmt.Sprintf("imoid=%#x addr=%#x loaderr=%v", imOid, imAddr, berr)
++		} else {
++			t := le.Uint32(im[40:44])
++			if t >= sealHashSHA256 && t <= sealHashSHA3_512 {
++				r.hashType = t
+ 			}
++			imdbg = fmt.Sprintf("imoid=%#x addr=%#x im32_48=%x type=%d", imOid, imAddr, im[32:48], t)
+ 		}
+ 	}
+ 	r.root, err = r.mapping(r.omap, r.rootOID, r.transaction)
  	if err != nil {
  		return nil, err
  	}
 +	if os.Getenv("IDROID_APFS_DEBUG") != "" {
-+		fmt.Printf("apfsdbg: vol incompat=%#x sealed=%v hashType=%d rootoid=%#x omapoid=%#x\n",
-+			le.Uint64(volume[56:]), r.sealed, r.hashType, r.rootOID, le.Uint64(volume[128:]))
++		fmt.Printf("apfsdbg: vol incompat=%#x sealed=%v hashType=%d rootoid=%#x omapoid=%#x txn=%d %s\n",
++			le.Uint64(volume[56:]), r.sealed, r.hashType, r.rootOID, le.Uint64(volume[128:]), r.transaction, imdbg)
 +	}
  	return r, nil
  }
  
-@@ -336,6 +341,11 @@
+@@ -336,6 +347,13 @@
  			block.sumLen, block.summed = n, true
  		}
  		if len(hash) > block.sumLen || !bytes.Equal(hash, block.sum[:len(hash)]) {
 +			if os.Getenv("IDROID_APFS_DEBUG") != "" {
-+				fmt.Printf("apfsdbg: mismatch addr=%#x hashType=%d nodeflags=%#x level=%d hashlen=%d hash=%x sumlen=%d sum=%x\n",
++				s512 := sha512.Sum512_256(block.data)
++				fmt.Printf("apfsdbg: mismatch addr=%#x hashType=%d nodeflags=%#x level=%d hashlen=%d hash=%x sumlen=%d sum=%x sha512_256=%x txn=%d\n",
 +					address, r.hashType, le.Uint16(block.data[32:]), le.Uint16(block.data[34:]),
-+					len(hash), hash, block.sumLen, block.sum[:block.sumLen])
++					len(hash), hash, block.sumLen, block.sum[:block.sumLen], s512, r.transaction)
++				_ = os.WriteFile(fmt.Sprintf("mismatch-%x.bin", address), block.data, 0644)
 +			}
  			return nil, fmt.Errorf("APFS child hash mismatch")
  		}
  	}
-@@ -531,6 +541,17 @@
+@@ -531,11 +549,36 @@
  				}
  				child += r.rootOID
  				childHash = rec.value[8 : 8+r.hashSize()]
@@ -50,5 +81,24 @@
 +			if os.Getenv("IDROID_APFS_DEBUG") != "" && depth == 0 {
 +				fmt.Printf("apfsdbg: root@%#x flags=%#x level=%d records=%d\n", address, node.flags, node.level, len(node.records))
  			}
++			childOid := child
  			child, err = r.mapping(r.omap, child, r.transaction)
  			if err != nil {
+ 				return nil, err
+ 			}
++			if os.Getenv("IDROID_APFS_DEBUG") != "" && childHash != nil {
++				if alt, merr := r.mapping(r.omap, childOid, ^uint64(0)); merr == nil {
++					if blk, berr := r.load(alt, r.sealed); berr == nil {
++						s256 := sha256.Sum256(blk.data)
++						s512 := sha512.Sum512_256(blk.data)
++						fmt.Printf("apfsdbg: altaddr=%#x sha256=%x sha512_256=%x parentHash=%x\n", alt, s256, s512, childHash)
++					} else {
++						fmt.Printf("apfsdbg: altaddr=%#x loaderr=%v\n", alt, berr)
++					}
++				} else {
++					fmt.Printf("apfsdbg: altmap err=%v\n", merr)
++				}
++			}
+ 		}
+ 		result, err = r.collect(result, child, object, physical, visited, depth+1, childHash)
+ 		if err != nil {
