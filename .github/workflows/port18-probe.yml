@@ -55,20 +55,13 @@ jobs:
       - name: List cache files and headers
         run: |
           python3 - <<'EOF' | tee probe.txt
-          import os, uuid as U
+          import os, struct, uuid as U
 
-          roots = []
+          print('== cache-out listing')
           for root, dirs, files in os.walk('cache-out'):
-              if os.path.basename(root) == 'com.apple.dyld':
-                  roots.append(root)
-          print('FOUND_DIRS:', roots)
-
-          for d in roots:
-              print('== DIR', d)
-              for n in sorted(os.listdir(d)):
-                  p = os.path.join(d, n)
-                  if not os.path.isfile(p):
-                      continue
+              for n in sorted(files):
+                  p = os.path.join(root, n)
+                  rel = os.path.relpath(p, 'cache-out')
                   sz = os.path.getsize(p)
                   with open(p, 'rb') as f:
                       h = f.read(0x100)
@@ -78,12 +71,12 @@ jobs:
                       u = str(U.UUID(bytes_le=raw)).upper()
                   except Exception:
                       u = raw.hex()
-                  # dyld_cache_header: mappingOffset@0x10, mappingCount@0x14,
-                  # imagesOffsetOld@0x18, imagesCountOld@0x1c, dyldBaseAddress@0x20
-                  import struct
-                  mo, mc = struct.unpack_from('<II', h, 0x10)
-                  base = struct.unpack_from('<Q', h, 0x20)[0]
-                  print(f'{n:64s} {sz:12d} magic=[{magic}] uuid={u} mapOff={mo:#x} mapCnt={mc} base={base:#x}')
+                  if magic.startswith('dyld_v1'):
+                      mo, mc = struct.unpack_from('<II', h, 0x10)
+                      base = struct.unpack_from('<Q', h, 0x20)[0]
+                      print(f'{rel:52s} {sz:12d} [{magic}] uuid={u} mapOff={mo:#x} mapCnt={mc} base={base:#x}')
+                  else:
+                      print(f'{rel:52s} {sz:12d} [{magic[:20]}] head={h[:16].hex()}')
           EOF
 
       - name: Upload probe results
