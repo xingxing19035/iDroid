@@ -1019,6 +1019,26 @@ var proMaxCodePatches = []codePatch{
 			0xAA0003F3, 0x9012E9A2, 0x91070042, 0xAA1303E0, 0x97B6A9AF, 0x35000100,
 			0xAA1303E0, 0xD0139F42, 0x913A6042, 0x97B6A9AA, 0x35000060, 0xA8C14FFE,
 			0x17FE1BBD, 0xA8C14FFE, 0x17FE1CC5}},
+	// ChronoServices IconStore (24B156 x1): ImageStore/IconStore writes icons with
+	// ImageFormat.heic and asks its ImageFormat->UTI identifier helper (0x18BD70EF8,
+	// 8 callers in the IconStore file code) for the identifier. HEVC encoding fails with
+	// -12782 and leaves chronod with empty temporary files to discard on every boot.
+	// Take the PNG case: the helper's two format branches (w21==1 JPEG at 0x18BD71018,
+	// w21>=2 HEIC-vs-PNG at 0x18BD71068) both become unconditional and fall through to
+	// the "public.png" identifier at 0x18BD710BC for the cache URL extension and the
+	// ImageIO destination alike. Same original words and sums as the old cache's
+	// 0x18BFF7CAC / 0x18C07A738 (b.ne +0x54 / b.ne +0x3c).
+	{addr: 0x18BD71018, sum: "081d2d7226185a2c2cae462a82d5197c19ab6977f7db695a0c81d46897c05a09",
+		words: []uint32{0x1400000F}},
+	{addr: 0x18BD71068, sum: "149d00acb1a8ab810e3dc36ee798d2d806179a6107fb48c3524cada2f352decd",
+		words: []uint32{0x14000015}},
+	// WeatherUI: WeatherConditionBackgroundModel.canShowAnimatedBackground takes its
+	// disabled path (returns false) so Weather keeps the gradient instead of submitting
+	// a VFXLoadRequest. The tbz w0 at 0x2035E8A64 (system capability check before the
+	// model's own format check) becomes an unconditional branch to the false path at
+	// +0x18, as in the old cache's 0x204EF2CE0 (same original word 0x360000C0 and sum).
+	{addr: 0x2035E8A64, sum: "c693e1a59039b59acf290d351674b8d49d6a2a0bd8383f90ef41b2c1e19295e6",
+		words: []uint32{0x14000006}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
