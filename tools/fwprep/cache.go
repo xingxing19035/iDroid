@@ -1039,6 +1039,13 @@ var proMaxCodePatches = []codePatch{
 	// +0x18, as in the old cache's 0x204EF2CE0 (same original word 0x360000C0 and sum).
 	{addr: 0x2035E8A64, sum: "c693e1a59039b59acf290d351674b8d49d6a2a0bd8383f90ef41b2c1e19295e6",
 		words: []uint32{0x14000006}},
+	// WeatherUI: executeRequests still runs when only removal requests arrive
+	// (canShowAnimatedBackground is disabled above). After pendingRequests is
+	// drained and replaced with the empty batch, take the empty-queue exit
+	// unconditionally instead of entering the VFX batch loop, exactly as the old
+	// cache's 0x204EB8A9C did: b.eq -> b, same target 0x2035AAD80.
+	{addr: 0x2035AA87C, sum: "9b2c907d70b53de282fd642ac94073567d01468fbf651df1c19a6b173687d3e8",
+		words: []uint32{0x14000141}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
