@@ -283,12 +283,13 @@ x1 指令编码来自 LLVM AArch64InstrFormats.td,并用缓存词频实证(全�
 3. `python scripts/crash2addr.py crash.log` → WeatherUI 侧最外帧即 play/pause 所在函数;
 4. 按旧补丁语义(play 入口 b 到 Mica 非 VFX play;pause completion 同步调用后返回)写两条补丁,重跑 wsl_build_patch.sh。
 
-### 5.4 kernel NDK 编译验证: 受网络阻塞,已最大限度本地验证(2026-12-18)
+### 5.4 kernel NDK 真实编译验证: PASS;APK 已自产出(2026-12-18)
 
-- 本地无 NDK(ikernel 成品由维护者构建机产出);下载 NDK r29(1.2GB)实测全部可达源(direct/google/tencent/huawei/aliyun/jsdelivr/codeload)仅 10-30KB/s,需 10 小时以上,后台可断点续传下载中(E:/idroid-work/toolchain/ndk-dl/),落地后用 WSL clang --target=aarch64-linux-android 编译验证。
-- 已完成的替代验证: tests/host/plainformtest 全绿(覆盖 5.1 表中寄存器形 PAC*/AUT* SPPC→NOP、RET* SPPC→RET、ADDPT 等 plain_form 全部新分支);g++ -fsyntax-only 对 isa_compat.cpp 无新增错误(60 个报错均为预存 bionic/glibc 头差异)。
+- 网络瓶颈解除: NDK r29(783MB) 经 dl.google.com 中国边缘节点 120.253.253.226(写入 hosts,永久生效) 5 分 38 秒下载完成,校验通过;hosts 修复同样覆盖 Android SDK 全部分发。
+- **ikernel 真实 NDK 编译 PASS**: WSL + NDK r29 + cmake/ninja,`scripts/build.sh` 47/47 目标全绿并完成链接——阶段 C 的 PAuth_LR/CPA 仿真(isa_compat.cpp)与 plain_forms.h 首次通过真实 aarch64-linux-android 交叉编译,5.4 的本地替代验证(plainformtest 全绿 + g++ 语法检查)升级为真实编译验证。
+- **APK 已自产出**: `build/apk/idroid.apk` 9.09MB,version 0.10-29-ge6c443a-dirty(31)。包含: libikernel.so(15MB,含全部 kernel 侧仿真) + libfwprep.so(8MB,含 proMaxCodePatches 31 条补丁 + plain 重写表,Go 交叉编译 GOOS=android)。JDK 21(华为镜像 1.4MB/s) + SDK cmdline-tools/platform-37.0/build-tools 37.0.0 全部就位。
+- 未包含(需 macOS/Xcode 构建,不阻塞启动与崩溃定位): guest-audio(无声音)、guest-dns(iOS 内无 DNS)、guest-installer(无 IPA 安装)、guest-location、GPU 栈(CPU 渲染可选)。若需要可在真机上先用维护者 release APK 的对应组件补齐。
+- 代理链备用就绪: 本机 xray + trojan us1 专线挂通(SOCKS 127.0.0.1:1080,证书钉扎 pinnedPeerCertSha256),实测 474KB/s;直连 Google 边缘节点(2.6MB/s)更快,未切换。us2/3/4 未配证书钉扎暂不可用。
 
-
-- 虚拟 MTE 标签机制(x1 用户态 MTE 使用情况待查,可能不需要)。
-- kernel NDK 真实编译(本地无 NDK,g++ 语法检查仅排除新语法错误;现存报错均为 bionic/glibc 头差异的预存项)。
-- 真机验证(与阶段 B 剩余 2 处 play/pause 的崩溃回溯定位一起做)。
+待办:
+- 真机验证(与阶段 B 剩余 2 处 play/pause 的崩溃回溯定位一起做): Pad 开 USB 调试 → adb install 本 APK → 本地 IPSW 首次制备 → Weather 触发动画 → scripts/grab-crash.sh + scripts/crash2addr.py 定位 play/pause。
