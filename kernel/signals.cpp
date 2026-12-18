@@ -1516,6 +1516,10 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
         logf("  object x21 %#llx +%#x = %#llx", (unsigned long long)m.regs[21], i * 8,
              (unsigned long long)v);
     }
+    uint64_t cls = m.regs[2] & 0x00ffffffffffffffull;
+    uint64_t cls_isa = 0;
+    if (vm::range_in_guest(cls, 8) && read_guest(cls, &cls_isa, 8))
+      logf("  class %#llx isa = %#llx", (unsigned long long)cls, (unsigned long long)cls_isa);
   }
   log_guest_frames(m.regs[29]);
   identify_tweak_culprit(m.pc, m.regs[30], m.regs[29]);
