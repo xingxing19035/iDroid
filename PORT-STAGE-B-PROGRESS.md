@@ -241,13 +241,32 @@ ChronoServices IconStore x2、SpringBoard SBCreateSnapshot x2、layeredIconCache
 **结论: 不再消耗静态分析,阶段 B 以 31/33 收口,play/pause 交给真机验证阶段
 (崩溃回溯直接给地址),随阶段 C 真机流程一起完成。**
 
-## 5. 阶段 C(未动,决定性门槛)
+## 5. 阶段 C(进行中,第一步已完成并推送: commit 3fed7cf)
 
-`kernel/isa_compat.cpp` 需新增 arm64e.x1 的:
-- `pacibsppc/paciasppc`(LR 签名,modifier=SP+PC)与 `retabsppc/retabsppcr`(带签名地址检查的返回)、
-  `autiasppc(r)` 等 FEAT_PAuth_LR 指令仿真(host 为 ARMv8.7-A,无 v9.5 扩展,执行即 SIGILL);
-- `addpt/subpt/maddpt/msubpt`(FEAT_CPA:结果顶字节与基址顶字节不同则投毒);
-- 虚拟 MTE 标签机制(MIE)。
-- 另外 `tools/fwprep/cache.go` 的 `plainPauth`/`rewriteCode` 也需覆盖 x1 的新 PAC 指令
-  (在无 PAuth 的 host 上把 pacibsppc 等改写为等价普通形式)。
-与阶段 B 并行可做;需要 arm64 设备验证。
+### 5.1 已完成: FEAT_PAuth_LR + FEAT_CPA 编码实证与仿真/重写(3fed7cf)
+
+x1 指令编码来自 LLVM AArch64InstrFormats.td,并用缓存词频实证(全部吻合):
+
+| 指令 | 编码 | WeatherUI 数量 | 处理 |
+|---|---|---|---|
+| pacibsppc | 0xDAC1A7FE | 9346(+邻区 21701) | fwprep 与 kernel 双侧改写为 NOP |
+| paciasppc | 0xDAC1A3FE | 0(A 键未用) | 同上 |
+| autibsppc label | 0xF3A00000 base + imm16<<5 + 0x1F | 3327(+7964) | 同上 |
+| retabsppc label | 0x55800000 base + imm16<<5 + 0x1F | ~2(其余为数据误报) | 仅 kernel 逐条仿真(16 固定位会误伤常量) |
+| retabsppcr/retaasppcr | 0xD721FFE0 / 0xD721FBE0 + Rm | 0 | fwprep 改写为 RET + kernel |
+| autiasppc(r)/171615 族 | bits15-13=100/101 的 0xDAC1xxxx | 0 | fwprep 改写为 NOP + kernel |
+| addpt | 0x9A00200x 族 | 1707(+6376) | 仅 kernel 仿真(无 plain form) |
+| maddpt/msubpt/subpt | 0x9B600000 / 0x9B608000 / 0xDA002000 族 | 少量 | 仅 kernel 仿真 |
+
+- hint 空间 pacibsp(154)/autibsp(117): host 自带 PAuth(键已被 ikernel 关闭)原生执行即等效 NOP,不需处理。
+- x1 使用模型: 序言 pacibsppc 签 LR,尾部 autibsppc #N + 普通 ret,tail-call 用 autibsppc + b。
+- fwprep plainPauth 新增: 寄存器形 PAC*/AUT* SPPC(0xDAC18xxx/0xDAC1Axxx 且 Rd=11110)与 AUT* SPPC label 改写为 NOP; RET* SPPC 寄存器形改写为 RET。缓存已全量重制备(-patch-only 不做 plain 重写,必须走 prepareCache)。
+- 连锁修正 4 条补丁(expect/sum 原来钉住 pacibsppc,重写后该词为 NOP): 0x18426657C、0x184614BFC、0x1842BE804、0x1C9D3CD0C; posterSnapshotProMax 替换序列首词 0xDAC1A7FE 改为 NOP(避免把会 trap 的指令写回缓存)。
+- kernel isa_compat.cpp 新增 pauth_lr()(dyld 与程序代码逐条仿真)与 cpa()(ADDPT/SUBPT/MADDPT/MSUBPT,保留首操作数顶字节 tag); plain_forms.h 的 Lacks 增加 pauth_lr 字段,plain_form 覆盖寄存器形。
+- 验证: go test 全绿(with-apfs.sh)、plainformtest 全绿、全量重制备 BUILD_OK/PATCH_OK、6 个代表站点字节逐一核对。
+
+### 5.2 待做
+
+- 虚拟 MTE 标签机制(x1 用户态 MTE 使用情况待查,可能不需要)。
+- kernel NDK 真实编译(本地无 NDK,g++ 语法检查仅排除新语法错误;现存报错均为 bionic/glibc 头差异的预存项)。
+- 真机验证(与阶段 B 剩余 2 处 play/pause 的崩溃回溯定位一起做)。
