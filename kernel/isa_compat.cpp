@@ -88,16 +88,28 @@ bool jscvt(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
-// Software PACGA yields a keyed 32-bit code in the upper half of the result
-// (kernel/pacga.cpp). Keep the key across guest forks so related processes compute the
-// same code; the stubs that replace a trapping PACGA read this same key (patch_pacga).
+// Software PACGA, x1's CPA-flavoured form: the pointer's top byte takes a keyed 8-bit
+// code and the rest of the pointer is kept (the classic 64-bit code would eat bits
+// 35:32 of the address, and the cache's pointers are dereferenced once their tag is
+// AND-stripped). Keep the key across guest forks so related processes compute the same
+// code; the stubs that replace a trapping PACGA read this same key (patch_pacga).
 uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
-  return pacga::code(g_generic_key.data(), pointer, modifier);
+  const uint64_t c = pacga::code(g_generic_key.data(), pointer, modifier);
+  return (c & 0xff00000000000000ull) | (pointer & 0x00ffffffffffffffull);
 }
 
 // PACGA Xd, Xn, Xm|SP.
 bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
-  if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
+  const uint64_t pointer = rn == 31 ? 0 : m.regs[rn];
+  // Diagnosis for the odd+tagged receiver that reaches _objc_retain_x1 as an object: a
+  // signed isa word used in the place of the object. Log every signing of the class
+  // (with and without the isa bit) so the site that builds the bad value shows itself.
+  if (pointer == 0x1ee083d19ull || pointer == 0x1ee083d18ull)
+    logf("ikernel: pacga watch: pc %#llx lr %#llx rd %u rn %u rm %u x0 %#llx x1 %#llx x2 %#llx x3 %#llx",
+         (unsigned long long)m.pc, (unsigned long long)m.regs[30], rd, rn, rm,
+         (unsigned long long)m.regs[0], (unsigned long long)m.regs[1],
+         (unsigned long long)m.regs[2], (unsigned long long)m.regs[3]);
+  if (rd != 31) m.regs[rd] = generic_code(pointer, rm == 31 ? m.sp : m.regs[rm]);
   m.pc += 4;
   return true;
 }
@@ -284,8 +296,14 @@ bool sha3(mcontext_t& m, uint32_t insn) {
 // authenticating leave the register alone, and an authenticated return is plain RET.
 bool pauth_lr(mcontext_t& m, uint32_t insn) {
   const uint32_t w = insn;
-  const bool ret_label = (w & 0xffe0001fu) == 0x5500001fu || (w & 0xffe0001fu) == 0x5580001fu;
-  const bool ret_reg = (w & 0xffffffe0u) == 0xd721fbe0u || (w & 0xffffffe0u) == 0xd721ffe0u;
+  // RET* SPPC label forms: the top byte is 0x55 and the low 5 bits are 0x1f, with the
+  // variant (RET A/B keys, and the plain RET) in bits 23:21. The cache's two real ones
+  // are 0x55000000 and 0x55800000; dyld (rootfs, never rewritten) runs 0x55200000
+  // (1602 of them) and 0x55400000 (6) as well, so any 0x55xxxx1f word is taken.
+  const bool ret_label = (w & 0xff00001fu) == 0x5500001fu;
+  const bool ret_reg = (w & 0xffffffe0u) == 0xd721fbe0u || (w & 0xffffffe0u) == 0xd721ffe0u ||
+                       (w & 0xffffffe0u) == 0xd65f0be0u || (w & 0xffffffe0u) == 0xd65f0fe0u;
+      // (the last two: RETAA/RETAB SPPC to a register, the cache's common return)
   if (ret_label || ret_reg) {
     // RET* SPPC, to LR (label form) or to the named register.
     const unsigned reg = ret_reg ? w & 31 : 30;
@@ -331,6 +349,176 @@ bool cpa(mcontext_t& m, uint32_t insn) {
   const uint64_t tag = base & 0xff00000000000000ull;
   const uint64_t body = (base & 0x00ffffffffffffffull) + val;
   if ((insn & 31) != 31) m.regs[insn & 31] = (body & 0x00ffffffffffffffull) | tag;
+  m.pc += 4;
+  return true;
+}
+
+// The 2025 scalar integer min/max (SMAX/UMAX/SMIN/UMIN, DP 2-source opcodes 011000-011011):
+// dyld clamps with these (38 UMIN and 28 UMAX sites), and so will the programs. No shipping
+// AArch64 core implements them yet, so each traps; there is no plain form, so each is done here.
+bool minmax(mcontext_t& m, uint32_t insn) {
+  const uint32_t top = insn & 0xffe00000u;
+  if (top != 0x9ac00000u && top != 0x1ac00000u) return false;  // DP 2-source, 64/32-bit
+  const unsigned op = (insn >> 10) & 63u;
+  if (op < 0b011000u || op > 0b011011u) return false;
+  const unsigned rm = (insn >> 16) & 31;
+  const unsigned rn = (insn >> 5) & 31;
+  const uint64_t a = rn == 31 ? 0 : m.regs[rn];
+  const uint64_t b = rm == 31 ? 0 : m.regs[rm];
+  const bool wide = top == 0x9ac00000u;
+  const int64_t sa = wide ? static_cast<int64_t>(a) : static_cast<int32_t>(a);
+  const int64_t sb = wide ? static_cast<int64_t>(b) : static_cast<int32_t>(b);
+  int64_t r;
+  switch (op) {
+    case 0b011000u: r = sa > sb ? sa : sb; break;  // SMAX
+    case 0b011001u: r = a > b ? a : b; break;      // UMAX
+    case 0b011010u: r = sa < sb ? sa : sb; break;  // SMIN
+    default: r = a < b ? a : b; break;             // UMIN
+  }
+  if ((insn & 31) != 31) m.regs[insn & 31] = wide ? r : r & 0xffffffffull;
+  m.pc += 4;
+  return true;
+}
+
+// The immediate forms of the same min/max family: SMAX/UMAX/SMIN/UMIN Xd, Xn, #imm8,
+// encoded like an add/sub immediate (sf 0 10001 110, variant in bits 19:18, the 8-bit
+// immediate signed for the S forms and unsigned for the U ones in bits 17:10).
+bool minmax_imm(mcontext_t& m, uint32_t insn) {
+  const uint32_t top = insn & 0xffe00000u;
+  if (top != 0x91c00000u && top != 0x11c00000u) return false;
+  const unsigned variant = (insn >> 18) & 3u;
+  const bool wide = top == 0x91c00000u;
+  const bool signed_op = (variant & 1) == 0;
+  const unsigned rn = (insn >> 5) & 31;
+  const uint64_t a = rn == 31 ? 0 : m.regs[rn];
+  const int64_t sa = wide ? static_cast<int64_t>(a) : static_cast<int32_t>(a);
+  int64_t r;
+  if (signed_op) {
+    const int64_t imm = static_cast<int8_t>((insn >> 10) & 0xffu);
+    r = (variant & 2) == 0 ? (sa > imm ? sa : imm) : (sa < imm ? sa : imm);
+  } else {
+    const uint64_t imm = (insn >> 10) & 0xffu;
+    r = (variant & 2) == 0 ? (a > imm ? a : imm) : (a < imm ? a : imm);
+  }
+  if ((insn & 31) != 31) m.regs[insn & 31] = wide ? r : r & 0xffffffffull;
+  m.pc += 4;
+  return true;
+}
+
+// CTZ, CNT and ABS (2025 additions to the one-source group, beside CLZ/CLS): count
+// trailing zeros (of zero, the register's width), population count, absolute value.
+bool ctz_cnt_abs(mcontext_t& m, uint32_t insn) {
+  const uint32_t top = insn & 0x7fe00000u;
+  if (top != 0x5ac00000u) return false;
+  const unsigned op2 = (insn >> 10) & 63u;
+  if (op2 < 6 || op2 > 8) return false;
+  const bool wide = (insn >> 31) & 1;
+  const unsigned rn = (insn >> 5) & 31;
+  const uint64_t v = rn == 31 ? 0 : m.regs[rn];
+  uint64_t r;
+  if (op2 == 6) {  // CTZ: of zero, the register's width
+    if (!v) r = wide ? 64 : 32;
+    else r = wide ? __builtin_ctzll(v) : __builtin_ctz(static_cast<unsigned>(v));
+  } else if (op2 == 7) {  // CNT: population count
+    r = wide ? __builtin_popcountll(v) : __builtin_popcount(static_cast<unsigned>(v));
+  } else if (wide) {  // ABS
+    const int64_t s = static_cast<int64_t>(v);
+    r = s < 0 ? 0 - s : s;
+  } else {
+    const int32_t s = static_cast<int32_t>(v);
+    r = static_cast<uint32_t>(s < 0 ? 0 - s : s);
+  }
+  if ((insn & 31) != 31) m.regs[insn & 31] = wide ? r : (uint32_t)r;
+  m.pc += 4;
+  return true;
+}
+
+// FEAT_CMPBR (2024, Armv9.6) compare-and-branch. Register form: sf 1110100 cc Rm sz
+// target Rt; immediate form: sf 1110101 cc imm6 0 target Rt. Conditions: GT/GE or
+// GT/LT (signed), HI/HS or HI/LO (unsigned), EQ/NE; the register form's halfword and
+// byte variants compare the bottom 16/8 bits. Target: pc + signext(imm9) * 4.
+bool cmpbr(mcontext_t& m, uint32_t insn) {
+  const uint32_t grp = insn & 0xfe000000u;
+  if (grp != 0x74000000u && grp != 0xf4000000u) return false;
+  const unsigned cc = (insn >> 21) & 7u;
+  if (cc == 4 || cc == 5) return false;
+  const bool wide = grp == 0xf4000000u;
+  const bool imm_form = insn & (1u << 24);
+  const unsigned rt = insn & 31;
+  uint64_t a = rt == 31 ? 0 : m.regs[rt];
+  uint64_t b;
+  if (imm_form) {
+    b = (insn >> 15) & 0x3fu;
+  } else {
+    const unsigned rm = (insn >> 16) & 31;
+    b = rm == 31 ? 0 : m.regs[rm];
+  }
+  unsigned width = 0;  // register form only: 0 full, 2 byte, 3 halfword
+  if (!imm_form) width = (insn >> 14) & 3u;
+  if (width == 2) a &= 0xffu, b &= 0xffu;
+  else if (width == 3) a &= 0xffffu, b &= 0xffffu;
+  else if (!wide) a &= 0xffffffffu, b &= 0xffffffffu;
+  int64_t sa;
+  if (width == 2) sa = static_cast<int8_t>(a);
+  else if (width == 3) sa = static_cast<int16_t>(a);
+  else if (!wide) sa = static_cast<int32_t>(a);
+  else sa = static_cast<int64_t>(a);
+  int64_t sb;
+  if (imm_form) sb = static_cast<int64_t>(b);
+  else if (width == 2) sb = static_cast<int8_t>(b);
+  else if (width == 3) sb = static_cast<int16_t>(b);
+  else if (!wide) sb = static_cast<int32_t>(b);
+  else sb = static_cast<int64_t>(b);
+  bool taken;
+  switch (cc) {
+    case 0: taken = sa > sb; break;                                        // GT
+    case 1: taken = imm_form ? sa < sb : sa >= sb; break;                  // LT / GE
+    case 2: taken = a > b; break;                                          // HI
+    case 3: taken = imm_form ? a < b : a >= b; break;                      // LO / HS
+    case 6: taken = a == b; break;                                         // EQ
+    default: taken = a != b; break;                                        // NE
+  }
+  const uint32_t t9 = (insn >> 5) & 0x1ffu;
+  const int64_t off = (t9 & 0x100u) ? static_cast<int64_t>(t9) - 0x200u : t9;
+  m.pc += taken ? off * 4 : 4;
+  return true;
+}
+
+// MTE pointer-tag arithmetic (IRG/GMI/SUBP/SUBPS) for a host with no MTE. The guest
+// runs with every tag 0 (accesses through tagged pointers have no tag masking here),
+// so IRG keeps the pointer's body untagged; SUBPS's flags come from the 56-bit bodies.
+bool tag_ops(mcontext_t& m, uint32_t insn) {
+  if ((insn & 0xffe00000u) != 0x9ac00000u) return false;  // 64-bit DP 2-source only
+  const unsigned op = (insn >> 10) & 63u;
+  if (op < 8 || op > 11) return false;  // IRG, GMI, SUBP, SUBPS
+  const unsigned rm = (insn >> 16) & 31;
+  const unsigned rn = (insn >> 5) & 31;
+  constexpr uint64_t body = 0x00ffffffffffffffull;
+  const uint64_t n = rn == 31 ? 0 : m.regs[rn];
+  const uint64_t mm = rm == 31 ? 0 : m.regs[rm];
+  uint64_t r;
+  if (op == 8) r = n & body;                     // IRG: a fresh tag, kept 0 (see above)
+  else if (op == 9) {
+    r = (n & body) | (mm & ~body);  // GMI: Xn's body, Xm's tag
+    // Diagnosis for the odd+tagged word that reaches _objc_retain_x1 as an object: log
+    // every GMI around the observed class so the site composing the bad value shows up.
+    const uint64_t nb = n & body;
+    if (nb == 0x1ee083d18ull || nb == 0x1ee083d19ull || r == 0x2000001ee083d19ull)
+      logf("ikernel: gmi watch: pc %#llx lr %#llx rn %u rm %u n %#llx m %#llx -> %#llx | x0 %#llx x1 %#llx x2 %#llx x16 %#llx",
+           (unsigned long long)m.pc, (unsigned long long)m.regs[30], rn, rm,
+           (unsigned long long)n, (unsigned long long)mm, (unsigned long long)r,
+           (unsigned long long)m.regs[0], (unsigned long long)m.regs[1],
+           (unsigned long long)m.regs[2], (unsigned long long)m.regs[16]);
+  }
+  else r = (n & body) - (mm & body) & body;      // SUBP/SUBPS
+  if ((insn & 31) != 31) m.regs[insn & 31] = r;
+  if (op == 11) {  // SUBPS: NZCV from the 56-bit subtraction
+    const uint64_t na = n & body, nb = mm & body, d = na - nb;
+    const bool neg = d & (1ull << 55), z = (d & body) == 0, carry = na >= nb;
+    const bool ovf = ((na ^ nb) & (1ull << 55)) != 0 && ((na ^ d) & (1ull << 55)) != 0;
+    m.pstate = (m.pstate & ~0xf0000000ull) | (neg ? 1ull << 31 : 0) | (z ? 1ull << 30 : 0) |
+               (carry ? 1ull << 29 : 0) | (ovf ? 1ull << 28 : 0);
+  }
   m.pc += 4;
   return true;
 }
@@ -431,6 +619,11 @@ bool emulate(ucontext_t* uc) {
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
     return sha3(m, insn);
   if (cpa(m, insn)) return true;
+  if (minmax(m, insn)) return true;
+  if (minmax_imm(m, insn)) return true;
+  if (ctz_cnt_abs(m, insn)) return true;
+  if (cmpbr(m, insn)) return true;
+  if (tag_ops(m, insn)) return true;
   if (g_pauth_lr && pauth_lr(m, insn)) return true;
   if (g_generic_pac && pacga::is_pacga(insn)) {
     const unsigned rd = insn & 31;
@@ -447,7 +640,10 @@ bool emulate(ucontext_t* uc) {
   if (g_address_pac && address_pac(m, insn)) return true;
   // Another thread may have rewritten a shared-cache PACGA to its stub after this thread trapped.
   if (g_generic_pac && g_pacga_stubs && loader::is_pacga_branch(m.pc, insn)) return true;
-  return rewritten_meanwhile(m.pc);
+  if (rewritten_meanwhile(m.pc)) return true;
+  ILOG(kLoad, "isa_compat: unhandled trap at pc %#llx insn %08x (jscvt %d apac %d gpac %d rcpc %d sha3 %d plr %d)",
+       (unsigned long long)m.pc, insn, g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3, g_pauth_lr);
+  return false;
 }
 
 }  // namespace idroid::isa_compat

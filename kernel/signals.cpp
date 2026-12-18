@@ -46,6 +46,9 @@
 extern "C" void idroid_signal_entry(int, siginfo_t*, void*);
 extern "C" __attribute__((visibility("hidden"))) uint32_t g_pending_guest_sigs = 0;
 extern "C" __attribute__((visibility("hidden"))) uint8_t g_need_reap_children = 0;
+// The SIGILL faulting word and pc, captured before any emulation could rewrite the page.
+uint32_t g_fault_insn;
+uint64_t g_fault_pc;
 // Read by the clock fast path in entry.S as one byte, like g_need_reap_children.
 extern "C" __attribute__((visibility("hidden"))) std::atomic<bool> g_sigchld_autoreap{false};
 static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_lock_free);
@@ -1019,6 +1022,78 @@ void read_guest_string(uint64_t addr, char* out, size_t cap) {
     if (*c == '\n') *c = ' ';
 }
 
+// Diagnosis for a dereference of something below the shared cache (a pointer that should
+// have been clean but is not): find every guest slot that holds the faulting register's
+// value, so the slot that wrote it shows itself. Eight-aligned words, bounded output.
+static int g_mask_hits;
+void scan_pointer_slots(uint64_t needle, uint64_t needle2) {
+  g_mask_hits = 0;
+  // Self-test: the crash reporter just read this slot with memcpy; if process_vm_readv
+  // cannot read the same word, the walk below reads nothing and every hit is a lie.
+  {
+    uint64_t probe = 0;
+    iovec local = {&probe, 8}, remote = {reinterpret_cast<void*>(0x1e059f998ull), 8};
+    const ssize_t ok = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    logf("  scan self-test: process_vm_readv(0x1e059f998) = %zd, value %#llx", ok,
+         (unsigned long long)probe);
+  }
+  FILE* f = fopen("/proc/self/maps", "re");
+  if (!f) return;
+  static uint64_t chunk[128 * 1024];  // 1 MiB
+  int hits = 0, hits2 = 0;
+  uint64_t scanned = 0, failed = 0;
+  char line[512];
+  while (fgets(line, sizeof line, f) && hits < 12 && hits2 < 8) {
+    uint64_t lo, hi;
+    if (sscanf(line, "%lx-%lx", &lo, &hi) != 2) continue;
+    if (!lo || hi <= lo || !vm::range_in_guest(lo, hi - lo)) continue;
+    if (!strchr(line, 'r')) continue;
+    for (uint64_t a = lo; a + 8 <= hi && scanned < (12ull << 30) && hits < 12 && hits2 < 8;) {
+      size_t want = static_cast<size_t>(std::min<uint64_t>(sizeof chunk, hi - a));
+      iovec local = {chunk, want}, remote = {reinterpret_cast<void*>(a), want};
+      const ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+      if (got <= 0) {
+        a += vm::kPage;
+        failed += vm::kPage;
+        continue;
+      }
+      scanned += got;
+      // 4-byte stride: an occurrence need not be 8-byte aligned (the ldp that loads
+      // the tagged word can read a slot at x19+0x10 with x19 not 8-aligned).
+      const auto* w32 = reinterpret_cast<const uint32_t*>(chunk);
+      const size_t units = static_cast<size_t>(got) / 4 - 1;
+      const uint32_t lo_w = static_cast<uint32_t>(needle), hi_w = static_cast<uint32_t>(needle >> 32);
+      const uint32_t lo2 = static_cast<uint32_t>(needle2), hi2 = static_cast<uint32_t>(needle2 >> 32);
+      // needle3 x1's body with the top byte ignored: finds the same signed reference
+      // carrying a different tag (the tag differs between processes).
+      const uint64_t body = needle & 0x00ffffffffffffffull;
+      const uint32_t lo3 = static_cast<uint32_t>(body), hi3 = static_cast<uint32_t>(body >> 32);
+      for (size_t i = 0; i < units && (hits < 12 || hits2 < 8); ++i) {
+        if (w32[i] == lo_w && w32[i + 1] == hi_w && hits < 12) {
+          logf("  slot %#llx holds the faulting x1 value", (unsigned long long)(a + i * 4));
+          ++hits;
+        } else if (needle2 && w32[i] == lo2 && w32[i + 1] == hi2 && hits2 < 8) {
+          logf("  slot %#llx holds x2 (clean class)", (unsigned long long)(a + i * 4));
+          ++hits2;
+        } else if (w32[i] == lo3 && w32[i + 1] == hi3 && body && g_mask_hits < 8) {
+          uint64_t val = 0;
+          iovec l = {&val, 8}, r = {reinterpret_cast<void*>(a + i * 4), 8};
+          if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) == 8) {
+            logf("  slot %#llx holds x1's body with another tag: %#llx",
+                 (unsigned long long)(a + i * 4), (unsigned long long)val);
+            ++g_mask_hits;
+          }
+        }
+      }
+      a += got;
+    }
+  }
+  fclose(f);
+  logf("  needle scan: %#llx x%d, %#llx x%d (%llu MiB walked, %llu MiB unreadable)",
+       (unsigned long long)needle, hits, (unsigned long long)needle2, hits2,
+       (unsigned long long)(scanned >> 20), (unsigned long long)(failed >> 20));
+}
+
 }  // namespace
 
 // What the process's libraries left for the crash reporter: each image of the shared cache
@@ -1068,6 +1143,8 @@ void log_crash_messages() {
   }
 }
 
+bool g_strip_retain_tag = false;
+
 namespace {
 
 // --probe: debugging breakpoints in guest code. A probe logs the registers when its
@@ -1092,6 +1169,52 @@ struct ReleaseProbe {
   ~ReleaseProbe() { g_probe_busy.clear(std::memory_order_release); }
 };
 constexpr uint32_t kProbeBrk = 0xD420FA00, kRearmBrk = 0xD420FA20;  // brk #0x7d0 / #0x7d1
+
+// The trampoline of loader.cpp's patch_retain_watch: the retain_x1 stub lands here with a
+// receiver whose top byte is non-zero — a signed pointer in the place of an object. Log
+// where the call came from and resume into the real function, which may well survive (the
+// tag is ignored for addressing) or crash in a way the needle scan then explains.
+constexpr uint32_t kRetainWatchBrk = 0xd4420020;  // brk #0x9001
+std::atomic<int> g_retain_watch_hits{0};
+
+bool retain_watch_hit(ucontext_t* uc) {
+  auto& m = uc->uc_mcontext;
+  uint32_t insn = 0;
+  memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
+  if (insn != kRetainWatchBrk) return false;
+  const int n = g_retain_watch_hits.fetch_add(1, std::memory_order_relaxed);
+  if (n < 50) {
+    logf("ikernel: retain watch: lr %#llx sp %#llx x0 %#llx x1 %#llx x2 %#llx x3 %#llx x4 %#llx x5 %#llx x6 %#llx x7 %#llx",
+         (unsigned long long)m.regs[30], (unsigned long long)m.sp, (unsigned long long)m.regs[0],
+         (unsigned long long)m.regs[1], (unsigned long long)m.regs[2], (unsigned long long)m.regs[3],
+         (unsigned long long)m.regs[4], (unsigned long long)m.regs[5], (unsigned long long)m.regs[6],
+         (unsigned long long)m.regs[7]);
+    // The producer is upstream: the caller passed the tagged word as an argument. The
+    // function entry saved its incoming lr at fp+8 — walk the frame pointer chain.
+    const pid_t pid = getpid();
+    uint64_t fp = m.regs[29];
+    for (int i = 0; i < 6 && fp && !(fp & 7); ++i) {
+      uint64_t pair[2] = {0, 0};
+      iovec local = {pair, sizeof pair}, remote = {(void*)fp, sizeof pair};
+      if (process_vm_readv(pid, &local, 1, &remote, 1, 0) != sizeof pair) break;
+      logf("ikernel: retain watch: fp[%d] %#llx -> lr %#llx", i, (unsigned long long)fp,
+           (unsigned long long)pair[1]);
+      fp = pair[0];
+    }
+  }
+  // Experiment: a signed class word (tag | class | ISA_BIT) reaches retain where an
+  // object is expected; the tag is left behind because the guest's AUT keys are off.
+  // Strip it here to the clean class (matching x2) and see whether the boot advances.
+  if (g_strip_retain_tag && (m.regs[1] & 0xff00000000000000ull) &&
+      (m.regs[1] & 0x00ffffffffffffffull) == ((m.regs[2] & 0x00ffffffffffffffull) | 1)) {
+    const uint64_t cleaned = m.regs[2] & 0x00ffffffffffffffull;
+    logf("ikernel: retain watch: stripping tag %#llx -> %#llx",
+         (unsigned long long)m.regs[1], (unsigned long long)cleaned);
+    m.regs[1] = cleaned;
+  }
+  m.pc = 0x1804052b0;  // _objc_retain_x1: the rewritten stub no longer computes it in x16
+  return true;
+}
 
 bool poke(uint64_t addr, uint32_t insn) { return vm::write_code(addr, &insn, 4); }
 
@@ -1153,11 +1276,13 @@ bool probe_hit(ucontext_t* uc) {
           p.hits_left = 1;
         }
       } else {
-        logf("probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
+        logf("probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x4 %#llx x5 %#llx x6 %#llx x7 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx x21 %#llx x22 %#llx x25 %#llx lr %#llx",
              (unsigned long long)p.addr, static_cast<int>(gettid()), (unsigned long long)m.regs[0],
              (unsigned long long)m.regs[1], (unsigned long long)m.regs[2], (unsigned long long)m.regs[3],
-             (unsigned long long)m.regs[8], (unsigned long long)m.regs[9], (unsigned long long)m.regs[19],
-             (unsigned long long)m.regs[20], (unsigned long long)m.regs[30]);
+             (unsigned long long)m.regs[4], (unsigned long long)m.regs[5], (unsigned long long)m.regs[6],
+             (unsigned long long)m.regs[7], (unsigned long long)m.regs[8], (unsigned long long)m.regs[9],
+             (unsigned long long)m.regs[19], (unsigned long long)m.regs[20], (unsigned long long)m.regs[21],
+             (unsigned long long)m.regs[22], (unsigned long long)m.regs[25], (unsigned long long)m.regs[30]);
       }
       if (p.reg >= 0) {
         uint64_t a = m.regs[p.reg] + p.off, v = 0, v2 = 0;
@@ -1325,14 +1450,73 @@ void identify_tweak_culprit(uint64_t pc, uint64_t lr, uint64_t fp) {
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
-  logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
+  logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx pstate %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
-       (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr));
+       (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr),
+       (unsigned long long)m.pstate);
   for (int i = 0; i < 30; i += 4)
     logf("  x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx", i,
          (unsigned long long)m.regs[i], i + 1, (unsigned long long)m.regs[i + 1], i + 2,
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
          (unsigned long long)(i + 3 < 31 ? m.regs[i + 3] : 0));
+  // The instruction the fault is at, and its neighbors: on a BTI violation this is an
+  // ordinary instruction that an indirect branch landed on (ILL_ILLOPC); a genuine
+  // unknown instruction shows itself here (PAuth_LR SPPC, CPA, LSE128, ...).
+  if (sig == SIGILL || sig == SIGTRAP || sig == SIGSEGV || sig == SIGBUS) {
+    uint32_t now = 0;
+    memcpy(&now, reinterpret_cast<void*>(m.pc), sizeof now);
+    if (sig == SIGILL && m.pc == g_fault_pc && now != g_fault_insn)
+      logf("  fault word at entry: %08x  (memory at pc now: %08x — page changed after the fault)",
+           g_fault_insn, now);
+    for (int i = 0; i < 8; i++) {
+      uint32_t word = 0;
+      uint64_t a = m.pc + (i - 4) * 4;
+      if (read_guest(a, &word, 4))
+        logf("  insn[%+d] %#llx: %08x%s", i - 4, (unsigned long long)a, word,
+             a == m.pc ? "  <- pc" : "");
+    }
+  }
+  // The mapping the fault is in: whether the host kernel could treat the code page
+  // specially (a file-backed executable page) or it is ikernel's own anonymous memory.
+  {
+    FILE* f = fopen("/proc/self/maps", "re");
+    if (f) {
+      char line[512];
+      while (fgets(line, sizeof line, f)) {
+        uint64_t lo, hi;
+        if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 && m.pc >= lo && m.pc < hi) {
+          for (char* e = line + strlen(line); e > line && (e[-1] == '\n' || e[-1] == '\r');) *--e = 0;
+          logf("  pc mapping: %s", line);
+          break;
+        }
+      }
+      fclose(f);
+    }
+  }
+  // A dereference below the shared cache means a pointer that should have been a clean
+  // address is carrying something else (a signature the host's disabled keys leave in
+  // place, a marked metadata word). Show every slot holding the faulting receiver so the
+  // writer of the bad value shows itself.
+  if (sig == SIGSEGV && reinterpret_cast<uint64_t>(si->si_addr) < vm::kSharedRegionBase) {
+    const uint64_t needle = m.regs[1];
+    if (needle) {
+      uint64_t slot = 0, got = 0;
+      if (read_guest(0x1e059f998, &slot, 8))
+        logf("  static slot 0x1e059f998 (swift cache) = %#llx", (unsigned long long)slot);
+      if (read_guest(0x1e0183cf0, &got, 8))
+        logf("  static slot 0x1e0183cf0 (got entry) = %#llx", (unsigned long long)got);
+      scan_pointer_slots(needle, m.regs[2]);
+    }
+  }
+  // The x21-form retain faults on a garbage isa in the object's slot: dump the object.
+  if (m.pc == 0x180405744ull && vm::range_in_guest(m.regs[21], 0x40)) {
+    for (int i = 0; i < 8; ++i) {
+      uint64_t v = 0;
+      if (read_guest(m.regs[21] + i * 8, &v, 8))
+        logf("  object x21 %#llx +%#x = %#llx", (unsigned long long)m.regs[21], i * 8,
+             (unsigned long long)v);
+    }
+  }
   log_guest_frames(m.regs[29]);
   identify_tweak_culprit(m.pc, m.regs[30], m.regs[29]);
   log_crash_messages();
@@ -1589,12 +1773,23 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       }
       return;
     }
-    case SIGILL:
+    case SIGILL: {
+      // Capture the faulting word before anything (a page rewrite in emulate) can
+      // change the memory at pc: the crash dump reads the memory as it is at dump time.
+      uint32_t fault_insn = 0;
+      memcpy(&fault_insn, reinterpret_cast<void*>(uc->uc_mcontext.pc), sizeof fault_insn);
+      g_fault_insn = fault_insn;
+      g_fault_pc = uc->uc_mcontext.pc;
+      // This kernel reports the retain watch's brk as ILL_ILLOPC (signal 4), not
+      // SIGTRAP — handle it before the emulators, which cannot match a brk anyway.
+      if (retain_watch_hit(uc)) return;
       if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
       if (emulate_sysreg(uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
       break;
+    }
     case SIGTRAP:
+      if (retain_watch_hit(uc)) return;
       if (probe_hit(uc)) return;
       crash_report(sig, si, uc, "breakpoint (brk)");
       break;

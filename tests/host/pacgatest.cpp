@@ -34,6 +34,13 @@ static void expect(bool ok, const char* what) {
 // PACGA Xd, Xn, Xm|SP
 static uint32_t pacga_insn(uint32_t d, uint32_t n, uint32_t m) { return 0x9ac03000u | m << 16 | n << 5 | d; }
 
+// What PACGA leaves in Xd on x1 (CPA): the code's top byte in the pointer's top byte,
+// the body kept.
+static uint64_t x1_code(const uint64_t key[2], uint64_t pointer, uint64_t modifier) {
+  const uint64_t c = pacga::code(key, pointer, modifier);
+  return (c & 0xff00000000000000ull) | (pointer & 0x00ffffffffffffffull);
+}
+
 // SipHash-2-4's own test vector: the 16 bytes 00..0f with the key 00..0f.
 static void known_answer() {
   const uint64_t key[2] = {0x0706050403020100ull, 0x0f0e0d0c0b0a0908ull};
@@ -124,14 +131,14 @@ static void routine_matches() {
   bool ok = true;
   for (int i = 0; i < 20000 && ok; ++i) {
     const uint64_t p = rng(), m = i & 1 ? rng() : rng() & 0xffff;
-    ok = routine(p, m) == pacga::code(g_key, p, m);
+    ok = routine(p, m) == x1_code(g_key, p, m);
   }
   expect(ok, "the routine's code is pacga::code's");
   // It reads the key where ikernel keeps it, at each call.
   const uint64_t before = routine(0x180001234, 0x42);
   g_key[1] ^= 1;
   const uint64_t after = routine(0x180001234, 0x42);
-  expect(after != before && after == pacga::code(g_key, 0x180001234, 0x42), "the routine follows the key");
+  expect(after != before && after == x1_code(g_key, 0x180001234, 0x42), "the routine follows the key");
   g_key[1] ^= 1;
   printf("ok routine\n");
 }
@@ -180,7 +187,7 @@ static bool run_case(uint32_t rd, uint32_t rn, uint32_t rm, std::mt19937_64& rng
   if (rd != 31) {
     const uint64_t pointer = rn == 31 ? 0 : in[rn];
     const uint64_t modifier = rm == 31 ? sp : in[rm];
-    check(out[rd] == pacga::code(g_key, pointer, modifier), "x%u is not the code", rd);
+    check(out[rd] == x1_code(g_key, pointer, modifier), "x%u is not the code", rd);
   }
   check(out[kNzcv] == in[kNzcv], "NZCV changed (%u)", 0);
   check(out[kSpAfter] == sp, "SP changed (%u)", 0);

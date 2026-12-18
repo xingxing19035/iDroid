@@ -17,11 +17,12 @@
 
 namespace idroid::pacga {
 
-// PACGA Xd, Xn, Xm|SP.
+// PACGA Xd, Xn, Xm|SP. x1's CPA-flavoured form: the pointer's top byte takes a keyed
+// 8-bit code and the rest of the pointer is kept.
 inline bool is_pacga(uint32_t insn) { return (insn & 0xffe0fc00u) == 0x9ac03000u; }
 
-// The keyed 32-bit code of (pointer, modifier) in the upper half of the result: SipHash-2-4
-// of the two words with the 128-bit key.
+// The keyed 8-bit code of (pointer, modifier) — the top byte of the SipHash-2-4 of the
+// two words with the 128-bit key — where the pointer's top byte was, its body kept.
 uint64_t code(const uint64_t key[2], uint64_t pointer, uint64_t modifier);
 
 // The routine every stub of one region calls. It is emitted at the region's start: data

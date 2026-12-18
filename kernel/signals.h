@@ -7,6 +7,9 @@
 
 namespace idroid {
 
+// Experiment: strip a signed class word's PAC tag at the retain watch (see signals.cpp).
+extern bool g_strip_retain_tag;
+
 // At the base of every guest thread's 256 KiB-aligned alternate signal stack.
 // [base, base + kAltStackOffset) sits below sigaltstack so signals can never overwrite
 // the fast-svc scratch/context area even during the stack switch back to guest code.

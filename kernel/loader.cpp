@@ -59,6 +59,11 @@ struct WrMap {
 };
 
 char g_cache_dir[256];
+// The cache's main file name. iOS through the A17 generation names it
+// dyld_shared_cache_arm64e; the arm64e.x1 caches of iOS 27 (A20 Pro) add _x1
+// (dyld_shared_cache_arm64e_x1, with the numbered subcaches beside it). Set by
+// map_shared_cache to the name that is actually there.
+char g_cache_main[48] = "dyld_shared_cache_arm64e";
 
 // The cache's executable mappings, and the regions next to them that hold PACGA stubs
 // (reserve_pacga_regions). Inherited across fork and kept across exec with the cache.
@@ -75,7 +80,7 @@ std::atomic_flag g_pacga_lock = ATOMIC_FLAG_INIT;
 // The cache's main file as the guest names it: in g_cache_dir, wherever that is.
 const char* cache_guest_path() {
   static char p[320];
-  snprintf(p, sizeof p, "%s/dyld_shared_cache_arm64e", g_cache_dir);
+  snprintf(p, sizeof p, "%s/%s", g_cache_dir, g_cache_main);
   return p;
 }
 char g_wr_files[kMaxWrFiles][path::kMax];
@@ -664,6 +669,50 @@ void reserve_pacga_regions() {
   ILOG(kLoad, "pacga: %d stub regions beside %d code mappings", g_npacga_regions, g_nexec_maps);
 }
 
+// Diagnosis for the tagged word that reaches _objc_retain_x1 as an object (the needle scan
+// in kernel/signals.cpp found no memory copy of it): the cache's retain_x1 stub
+// (adrp x16, ...; add x16, x16, #0x2b0; br x16) is rewritten to reach a trampoline that
+// traps when the receiver's top byte is non-zero — a signed pointer in the place of an
+// object — and passes every clean receiver through untouched. The SIGTRAP handler
+// (kernel/signals.cpp: retain_watch_hit) logs the registers and resumes into the function.
+constexpr uint64_t kRetainStubSite = 0x18813f480;
+constexpr uint64_t kRetainTarget = 0x1804052b0;  // _objc_retain_x1
+constexpr uint32_t kRetainWatchBrk = 0xd4420020;  // brk #0x9001 (signals.cpp knows it too)
+
+bool patch_retain_watch() {
+  // The host has FEAT_PACG (no software PACGA, so no pacga regions), and the stubs here are
+  // packed 4 words each (adrp x16; add x16, #0x2b0; br x16; brk #1) with no padding between.
+  // So the whole stub is rewritten: the target is within a B's reach of the stub (about
+  // 125 MiB), and the trap resume (kernel/signals.cpp) jumps straight to it — no x16 needed.
+  uint32_t w[4];
+  memcpy(w, reinterpret_cast<const void*>(kRetainStubSite), sizeof w);
+  if ((w[0] & 0x9f00001fu) != 0x90000010u ||  // adrp x16
+      (w[1] & 0xffc003ffu) != 0x91000210u ||  // add x16, x16, #imm
+      w[2] != 0xd61f0200u ||                  // br x16
+      (w[3] & 0xffe0001fu) != 0xd4200000u) {  // brk #imm padding
+    logf("ikernel: retain watch: stub %#llx is not the known one (%#x %#x %#x %#x)",
+         (unsigned long long)kRetainStubSite, w[0], w[1], w[2], w[3]);
+    return false;
+  }
+  uint32_t tramp[4] = {0xd378fc31u,   // lsr x17, x1, #56
+                       0xb4000051u,   // cbz x17, stub+12
+                       kRetainWatchBrk,
+                       0};            // b kRetainTarget, encoded below
+  uint32_t b = 0;
+  if (!pacga::encode_b(kRetainStubSite + 12, kRetainTarget, &b)) {
+    logf("ikernel: retain watch: the target is out of a B's reach");
+    return false;
+  }
+  tramp[3] = b;
+  if (!vm::write_code(kRetainStubSite, tramp, sizeof tramp)) {
+    logf("ikernel: retain watch: cannot write the stub");
+    return false;
+  }
+  logf("ikernel: retain watch: stub %#llx patched in place",
+       (unsigned long long)kRetainStubSite);
+  return true;
+}
+
 }  // namespace
 
 namespace {
@@ -704,9 +753,11 @@ const char* shared_cache_dir() {
   static const char* found = nullptr;
   if (found) return found;
   for (const char* d : kDirs) {
-    char guest[path::kMax], host[path::kMax];
-    snprintf(guest, sizeof guest, "%s/dyld_shared_cache_arm64e", d);
-    if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return found = d;
+    for (const char* n : {"dyld_shared_cache_arm64e", "dyld_shared_cache_arm64e_x1"}) {
+      char guest[path::kMax], host[path::kMax];
+      snprintf(guest, sizeof guest, "%s/%s", d, n);
+      if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return found = d;
+    }
   }
   return found = kDirs[0];
 }
@@ -726,11 +777,20 @@ void map_shared_cache(const char* guest_dir) {
   DIR* d = opendir(host);
   if (!d) fatal("cache dir %s: %s", host, strerror(errno));
   char main_path[path::kMax];
-  snprintf(main_path, sizeof main_path, "%s/dyld_shared_cache_arm64e", host);
+  const char* main_name = nullptr;
+  for (const char* n : {"dyld_shared_cache_arm64e", "dyld_shared_cache_arm64e_x1"}) {
+    snprintf(main_path, sizeof main_path, "%s/%s", host, n);
+    if (access(main_path, R_OK) == 0) {
+      main_name = n;
+      break;
+    }
+  }
+  if (!main_name) main_name = "dyld_shared_cache_arm64e";
+  snprintf(g_cache_main, sizeof g_cache_main, "%s", main_name);
   map_cache_file(main_path, true);
   if (!g_cache.base) fatal("no shared cache at %s", main_path);
   while (dirent* e = readdir(d)) {
-    if (!is_cache_file(e->d_name) || strcmp(e->d_name, "dyld_shared_cache_arm64e") == 0) continue;
+    if (!is_cache_file(e->d_name) || strcmp(e->d_name, g_cache_main) == 0) continue;
     char p[path::kMax];
     snprintf(p, sizeof p, "%s/%s", host, e->d_name);
     map_cache_file(p, false);
@@ -755,6 +815,7 @@ void map_shared_cache(const char* guest_dir) {
   patch_shared_cache_fast_svc();
   make_dynamic_region(guest_dir);
   reserve_pacga_regions();
+  patch_retain_watch();
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
     uint64_t dlen = vm::round_up(g_cache.dynamic_size);

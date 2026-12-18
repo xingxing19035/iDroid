@@ -24,6 +24,7 @@ uint32_t eor_ror(uint32_t d, uint32_t n, uint32_t m, uint32_t r) {
   return 0xca000000u | 3u << 22 | m << 16 | r << 10 | n << 5 | d;
 }
 uint32_t eor(uint32_t d, uint32_t n, uint32_t m) { return 0xca000000u | m << 16 | n << 5 | d; }
+uint32_t orr(uint32_t d, uint32_t n, uint32_t m) { return 0xaa000000u | m << 16 | n << 5 | d; }
 // ROR Xd, Xn, #r (EXTR Xd, Xn, Xn, #r)
 uint32_t ror(uint32_t d, uint32_t n, uint32_t r) { return 0x93c00000u | n << 16 | r << 10 | n << 5 | d; }
 // Logical immediates: N:immr:imms of the bitmask.
@@ -31,6 +32,8 @@ uint32_t eor_imm(uint32_t d, uint32_t n, uint32_t nrs) { return 0xd2000000u | nr
 uint32_t and_imm(uint32_t d, uint32_t n, uint32_t nrs) { return 0x92000000u | nrs << 10 | n << 5 | d; }
 constexpr uint32_t kImm0xff = 1u << 12 | 0u << 6 | 7u;             // N=1 immr=0 imms=7
 constexpr uint32_t kImmHigh32 = 1u << 12 | 32u << 6 | 31u;         // N=1 immr=32 imms=31
+constexpr uint32_t kImmTagTop = 1u << 12 | 8u << 6 | 7u;           // 0xff00000000000000 = ones(8) ror 8
+constexpr uint32_t kImmBody = 1u << 12 | 0u << 6 | 55u;            // 0x00ffffffffffffff
 uint32_t movz(uint32_t d, uint32_t imm16, uint32_t hw) { return 0xd2800000u | hw << 21 | imm16 << 5 | d; }
 uint32_t mov(uint32_t d, uint32_t m) { return 0xaa0003e0u | m << 16 | d; }  // ORR Xd, XZR, Xm
 uint32_t ldr_literal(uint32_t t, int64_t delta) {
@@ -99,7 +102,7 @@ size_t emit_routine(uint8_t* out, const uint64_t* key) {
   const uint64_t key_at = reinterpret_cast<uint64_t>(key);
   memcpy(out, &key_at, 8);
   memcpy(out + 8, kInit, sizeof kInit);
-  constexpr size_t kWords = 6 + 4 + 1 + 3 * (2 + 2 * 10) + 1 + 4 * 10 + 5;
+  constexpr size_t kWords = 6 + 4 + 1 + 3 * (2 + 2 * 10) + 1 + 4 * 10 + 8;
   static_assert(kRoutineEntry + 4 * kWords <= kRoutineBytes);
   uint32_t w[kWords];
   size_t n = 0;
@@ -133,10 +136,16 @@ size_t emit_routine(uint8_t* out, const uint64_t* key) {
   }
   w[n++] = eor_imm(4, 4, kImm0xff);
   for (unsigned i = 0; i < 4; ++i) round();
-  w[n++] = eor(0, 2, 3);
-  w[n++] = eor(0, 0, 4);
-  w[n++] = eor(0, 0, 5);
-  w[n++] = and_imm(0, 0, kImmHigh32);
+  // x1's CPA-flavoured PACGA: the pointer's top byte takes the code's top byte and the
+  // rest of the pointer is kept (the 64-bit code of the classic form would eat bits
+  // 35:32 of the address). x0 still holds the pointer: the rounds never write it.
+  w[n++] = eor(1, 2, 3);
+  w[n++] = eor(1, 1, 4);
+  w[n++] = eor(1, 1, 5);
+  w[n++] = and_imm(1, 1, kImmHigh32);
+  w[n++] = and_imm(1, 1, kImmTagTop);
+  w[n++] = and_imm(0, 0, kImmBody);
+  w[n++] = orr(0, 0, 1);
   w[n++] = kRet;
   memcpy(out + kRoutineEntry, w, n * 4);
   return kRoutineEntry + n * 4;
