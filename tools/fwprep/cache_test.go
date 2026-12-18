@@ -47,6 +47,16 @@ var pauthCases = []struct {
 	{"fjcvtzs w0, d1: left", 0x1E7E0020, 0},
 	{"pacibsp: a hint, left", 0xD503237F, 0},
 	{"ret", 0xD65F03C0, 0},
+	// FEAT_PAuth_LR (arm64e.x1): the PC-signing forms.
+	{"pacibsppc", 0xDAC1A7FE, insnNop},
+	{"paciasppc", 0xDAC1A3FE, insnNop},
+	{"pacia171615", 0xDAC18BFE, insnNop},
+	{"autibsppcr x6", 0xDAC194DE, insnNop},
+	{"autibsppc #81 -> nop", 0xF3A00A3F, insnNop},
+	{"autiasppc #11 -> nop", 0xF380017F, insnNop},
+	{"retabsppcr x5 -> ret", 0xD721FFE5, insnRet},
+	{"retaasppcr x5 -> ret", 0xD721FBE5, insnRet},
+	{"retabsppc label: left (ikernel does it)", 0x5581F01F, 0},
 }
 
 func TestHostOptions(t *testing.T) {

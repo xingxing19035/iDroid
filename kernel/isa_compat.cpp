@@ -26,7 +26,7 @@
 namespace idroid::isa_compat {
 namespace {
 
-bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
+bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3, g_pauth_lr;
 std::atomic<bool> g_cntpct{false};
 bool g_pacga_stubs = true;
 std::array<uint64_t, 2> g_generic_key;
@@ -114,14 +114,14 @@ plain_forms::CodeRanges g_ranges;
 Lock g_ranges_lock;
 
 plain_forms::Lacks lacks() {
-  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
+  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed), g_pauth_lr};
 }
 
 // The trap at pc: true when its page has been rewritten and the instruction is to run again.
 bool rewrite_page(uint64_t pc) {
   static uint32_t words[vm::kPage / 4];  // (under the lock)
   const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !l.pauth_lr) return false;
   Hold hold(g_ranges_lock);
   if (!g_ranges.contains(pc)) return false;
   const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
@@ -147,7 +147,7 @@ bool rewrite_page(uint64_t pc) {
 // The trap at pc was taken before another thread rewrote its page: the word is plain by now.
 bool rewritten_meanwhile(uint64_t pc) {
   const auto l = lacks();
-  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
+  if (!l.address_pac && !l.rcpc && !l.cntpct && !l.pauth_lr) return false;
   Hold hold(g_ranges_lock);
   return g_ranges.contains(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
 }
@@ -274,6 +274,67 @@ bool sha3(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
+// FEAT_PAuth_LR (arm64e.x1) signs and authenticates the program counter itself with the
+// SPC key, using a program-address discriminator: PAC* SPPC at a function's entry, AUT*
+// SPPC after its calls, RET* SPPC for its returns. No ARMv8 host implements the extension,
+// so each of these traps; the shared cache's are their plain forms already
+// (tools/fwprep/cache.go), as are the pages of images that were trapped in (plain_form):
+// what reaches here is dyld, the programs, and the RET* label form the rewriter leaves
+// (its 16 fixed bits would hit plain constants). With the guest's keys off, signing and
+// authenticating leave the register alone, and an authenticated return is plain RET.
+bool pauth_lr(mcontext_t& m, uint32_t insn) {
+  const uint32_t w = insn;
+  const bool ret_label = (w & 0xffe0001fu) == 0x5500001fu || (w & 0xffe0001fu) == 0x5580001fu;
+  const bool ret_reg = (w & 0xffffffe0u) == 0xd721fbe0u || (w & 0xffffffe0u) == 0xd721ffe0u;
+  if (ret_label || ret_reg) {
+    // RET* SPPC, to LR (label form) or to the named register.
+    const unsigned reg = ret_reg ? w & 31 : 30;
+    const uint64_t target = m.regs[reg];
+    if ((target & 3) || !vm::range_in_guest(target, 4)) return false;
+    m.pc = target;
+    return true;
+  }
+  const bool unary = ((w & 0xffffe000u) == 0xdac18000u || (w & 0xffffe000u) == 0xdac1a000u) &&
+                     (w & 31) == 30;
+  const bool label = (w & 0xffe0001fu) == 0xf380001fu || (w & 0xffe0001fu) == 0xf3a0001fu;
+  if (unary || label) {
+    m.pc += 4;  // PAC* SPPC, PAC* 171615, AUT* SPPC (either form), AUT* 171615.
+    return true;
+  }
+  return false;
+}
+
+// FEAT_CPA (arm64e.x1) computes on poisoned pointers: the top byte of the pointer holds
+// its tag, the arithmetic runs on the rest of it, and the result takes the first
+// operand's tag. Plain ADD would pour the tag into the address, and no plain form keeps
+// it: each trap is done here. The cache's are not rewritten either
+// (tools/fwprep/cache.go), so every one reaches here first.
+bool cpa(mcontext_t& m, uint32_t insn) {
+  uint64_t base, val;
+  if ((insn & 0xffe02000u) == 0x9a002000u || (insn & 0xffe02000u) == 0xda002000u) {
+    // ADDPT/SUBPT Xd, Xn, Xm, lsl #imm3: sub is bit 30.
+    const unsigned rm = (insn >> 16) & 31;
+    const unsigned rn = (insn >> 5) & 31;
+    base = rn == 31 ? m.sp : m.regs[rn];
+    val = rm == 31 ? 0 : m.regs[rm] << ((insn >> 10) & 7);
+    if (insn & (1u << 30)) val = ~val + 1;
+  } else if ((insn & 0xffe00000u) == 0x9b600000u) {
+    // MADDPT/MSUBPT Xd, Xn, Xm, Xa: sub is bit 15.
+    const unsigned rn = (insn >> 5) & 31;
+    const unsigned rm = (insn >> 16) & 31;
+    const unsigned ra = (insn >> 10) & 31;
+    base = ra == 31 ? 0 : m.regs[ra];
+    const uint64_t prod = (rn == 31 ? 0 : m.regs[rn]) * (rm == 31 ? 0 : m.regs[rm]);
+    val = insn & (1u << 15) ? ~prod + 1 : prod;
+  } else
+    return false;
+  const uint64_t tag = base & 0xff00000000000000ull;
+  const uint64_t body = (base & 0x00ffffffffffffffull) + val;
+  if ((insn & 31) != 31) m.regs[insn & 31] = (body & 0x00ffffffffffffffull) | tag;
+  m.pc += 4;
+  return true;
+}
+
 }  // namespace
 
 bool emulates_address_pac() { return g_address_pac; }
@@ -289,13 +350,16 @@ void init() {
   g_generic_pac = !(hwcap & HWCAP_PACG);
   g_rcpc = !(hwcap & HWCAP_LRCPC);
   g_sha3 = !(hwcap & HWCAP_SHA3);
+  // No AArch64 host exposes FEAT_PAuth_LR (arm64e.x1's sign-PC authentication) yet; and
+  // where one would, the guest's keys are off, so its plain forms are exact all the same.
+  g_pauth_lr = true;
   // (also where the processor has PACGA: the shared cache may ask for it all the same, see emulate())
   if (getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
-  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3)
-    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
+  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3 || g_pauth_lr)
+    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
          g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "",
-         g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "");
+         g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "", g_pauth_lr ? " PAuth_LR" : "");
 }
 
 // The host lets a guest read these counters only where its kernel enables them at EL0 (CNTKCTL_EL1),
@@ -359,12 +423,15 @@ bool emulate(ucontext_t* uc) {
   // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
   if ((insn & 0xffff8000u) == 0x8000u && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)
     return generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3 && !g_pauth_lr)
+    return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
     return sha3(m, insn);
+  if (cpa(m, insn)) return true;
+  if (g_pauth_lr && pauth_lr(m, insn)) return true;
   if (g_generic_pac && pacga::is_pacga(insn)) {
     const unsigned rd = insn & 31;
     const unsigned rn = (insn >> 5) & 31;

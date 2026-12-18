@@ -10,7 +10,7 @@
 namespace idroid::plain_forms {
 
 struct Lacks {
-  bool address_pac, rcpc, cntpct;
+  bool address_pac, rcpc, cntpct, pauth_lr;
 };
 
 // The plain form of w, which does what ikernel does for it in software where the address keys are
@@ -38,6 +38,24 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
   }
   if (lacks.rcpc && (w & 0x3ffffc00u) == 0x38bfc000u) return 0x08dffc00u | (w & 0xc00003ffu);  // LDAPR: LDAR
   if (lacks.cntpct && (w & 0xffffffe0u) == 0xd53be020u) return 0xd53be040u | (w & 31u);         // CNTPCT_EL0: CNTVCT_EL0
+  if (lacks.pauth_lr) {
+    // FEAT_PAuth_LR (arm64e.x1) signs and authenticates the program counter with the SPC
+    // key, with a program-address discriminator: PAC* SPPC at a function's entry, AUT*
+    // SPPC after its calls, RET* SPPC for its returns. No host implements the extension
+    // yet, and where one would, the guest's keys are off (ikernel), so the plain forms
+    // are exact. The register forms of PAC*/AUT* share their top bits with nothing the
+    // architecture has allocated, and the RET* register form's Rm is the only variable
+    // field, so rewriting them here cannot hit a constant. The RET* label form, whose
+    // 16-bit discriminator is variable, shares 16 fixed bits with plain constants, and
+    // the cache has almost no true one (the compilers end in AUT* SPPC and a plain RET):
+    // each is done per trap instead (isa_compat.cpp: pauth_lr).
+    if (((w & 0xffffe000u) == 0xdac18000u || (w & 0xffffe000u) == 0xdac1a000u) && (w & 31) == 30)
+      return 0xd503201fu;  // PAC* SPPC, PAC* 171615, AUT* SPPC Rn, AUT* 171615: NOP
+    if ((w & 0xffe0001fu) == 0xf380001fu || (w & 0xffe0001fu) == 0xf3a0001fu)
+      return 0xd503201fu;  // AUT* SPPC label: NOP
+    if ((w & 0xffffffe0u) == 0xd721fbe0u || (w & 0xffffffe0u) == 0xd721ffe0u)
+      return 0xd65f03c0u;  // RET* SPPC Rm: RET
+  }
   return 0;
 }
 

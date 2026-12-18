@@ -53,6 +53,19 @@ constexpr Case kPauth[] = {
     {"ret", 0xd65f03c0u, 0u},
 };
 
+constexpr Case kPauthLR[] = {
+    {"pacibsppc", 0xdac1a7feu, 0xd503201fu},
+    {"paciasppc", 0xdac1a3feu, 0xd503201fu},
+    {"pacia171615", 0xdac18bfeu, 0xd503201fu},
+    {"autibsppcr x6", 0xdac194deu, 0xd503201fu},
+    {"autibsppc #81", 0xf3a00a3fu, 0xd503201fu},
+    {"autiasppc #11", 0xf380017fu, 0xd503201fu},
+    {"retabsppcr x5 -> ret", 0xd721ffe5u, 0xd65f03c0u},
+    {"retaasppcr x5 -> ret", 0xd721fbe5u, 0xd65f03c0u},
+    {"retabsppc label: left", 0x5581f01fu, 0u},
+    {"ret: left", 0xd65f03c0u, 0u},
+};
+
 constexpr Case kRcpc[] = {
     {"ldapr x0, [x1] -> ldar", 0xf8bfc020u, 0xc8dffc20u},
     {"ldapr w2, [x3] -> ldar", 0xb8bfc062u, 0x88dffc62u},
@@ -189,6 +202,7 @@ int main() {
   test_cases("without PAuth", kPauth, {.address_pac = true, .rcpc = false, .cntpct = false});
   test_cases("without RCpc", kRcpc, {.address_pac = false, .rcpc = true, .cntpct = false});
   test_cases("trapped CNTPCT_EL0", kCntpct, {.address_pac = false, .rcpc = false, .cntpct = true});
+  test_cases("without PAuth_LR", kPauthLR, {.address_pac = false, .rcpc = false, .cntpct = false, .pauth_lr = true});
   test_sections();
   test_corecrypto_kept();
   test_ranges();

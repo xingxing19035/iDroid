@@ -533,6 +533,23 @@ const (
 	pacgaMask      = 0xFFE0FC00
 	pacga          = 0x9AC03000 // PACGA Xd, Xn, Xm|SP
 	udfPacga       = 0x00008000 // UDF #(1<<15 | m<<10 | n<<5 | d): PACGA for ikernel to do
+	// FEAT_PAuth_LR (arm64e.x1) signs and authenticates the program counter with the SPC
+	// key: PAC* SPPC at a function's entry, AUT* SPPC after its calls, RET* SPPC for its
+	// returns. No host implements the extension, and with the address keys off they are
+	// no-ops and an authenticated return is plain RET: the same plain forms as above. The
+	// register forms' only variable fields are their registers, so their rewrite cannot
+	// hit a constant; the label form of RET* SPPC, whose 16 fixed bits a constant can
+	// carry, is left to ikernel (kernel/isa_compat.cpp: pauth_lr), for the compilers
+	// barely use it: they end in AUT* SPPC and a plain RET.
+	ppcFixedMask   = 0xFFFFE000 // bits31-13 (the family's bits15-13 are 100 or 101)
+	ppcFixed       = 0xDAC18000 // PACNBIA(S)PPC, PACIA/B171615, AUTIA/B SPPCR
+	ppcFixedHi     = 0xDAC1A000 // PACIA/B SPPC, AUTIA/B171615
+	ppcPcRelMask   = 0xFFE0001F // bits31-21, with Rd = 11111
+	autiasppcPcRel = 0xF380001F // AUTIASPPC label
+	autibsppcPcRel = 0xF3A0001F // AUTIBSPPC label
+	retSppcrMask   = 0xFFFFFFE0
+	retaasppcr     = 0xD721FBE0 // RETAASPPC Rm
+	retabsppcr     = 0xD721FFE0 // RETBSPPC Rm
 )
 
 // emptySlotCheck is what the word at off becomes on a host without LSE2, or 0 where it stays.
@@ -615,6 +632,14 @@ func plainPauth(w uint32) uint32 {
 		case off >= -256:
 			return ldurUnscaled | uint32(off)&0x1FF<<12 | rn<<5 | rt
 		}
+	case (w&ppcFixedMask == ppcFixed || w&ppcFixedMask == ppcFixedHi) && w&0x1F == 0x1E:
+		return insnNop
+	case w&ppcPcRelMask == autiasppcPcRel,
+		w&ppcPcRelMask == autibsppcPcRel:
+		return insnNop
+	case w&retSppcrMask == retaasppcr,
+		w&retSppcrMask == retabsppcr:
+		return insnRet
 	}
 	return 0
 }
@@ -780,8 +805,9 @@ const proMaxCacheUUID = "5d69d3ebd9643dc990f55c3e0a5d6a7b"
 func posterSnapshotProMax() []uint32 {
 	const epilogue = 0x220CA1E3C
 	// The original prologue (stack frame 0xd0, stack canary at sp + 0x48), kept so the
-	// epilogue's canary check and register restores match.
-	w := []uint32{0xDAC1A7FE, 0xD10343FF, 0x6D052BEB, 0x6D0623E9, 0xA9076FFC, 0xA90867FA,
+	// epilogue's canary check and register restores match. The entry's pacibsppc is a
+	// NOP by now (plainPauth), and stays one: writing the signed form back would trap.
+	w := []uint32{insnNop, 0xD10343FF, 0x6D052BEB, 0x6D0623E9, 0xA9076FFC, 0xA90867FA,
 		0xA9095FF8, 0xA90A57F6, 0xA90B4FF4, 0xA90C7BFD, 0x910303FD, 0x9023AA88, 0xF940A508,
 		0xF9400108, 0xF90027E8}
 	pc := func() uint64 { return posterPCProMax + 4*uint64(len(w)) }
@@ -832,25 +858,28 @@ var proMaxCodePatches = []codePatch{
 	// device exists, so the server renders in software: renderer() becomes a
 	// jump to CA::WindowServer::Server::sw_renderer() (0x1845CCBBC), the CPU
 	// renderer every server carries; render_update/render_surface take whatever
-	// renderer() returns. (Old cache: 0x184301BB4 -> 0x1846713D8.)
-	{addr: 0x18426657C, expect: []uint32{0xDAC1A7FE}, words: []uint32{branch(0x18426657C, 0x1845CCBBC)}},
+	// renderer() returns. (Old cache: 0x184301BB4 -> 0x1846713D8.) The entry's
+	// pacibsppc is a NOP by now (plainPauth), which is what the patch expects.
+	{addr: 0x18426657C, expect: []uint32{insnNop}, words: []uint32{branch(0x18426657C, 0x1845CCBBC)}},
 	// QuartzCore query_displays: starts a five-second retry budget before the
 	// first synchronous CASGetDisplays (add x21, x0, x19 = now + 5 s). Give the
 	// loop 40 s: add x21, x19, x0, lsl #3. The old cache had the same word
 	// (0x8B130015) at 0x1843D6800 and the same replacement.
 	{addr: 0x184339744, sum: "8b3b581f56412ca9ec38b6012a149fedef4e60d9e607670a29d4c888a4babdca", words: []uint32{0x8B000E75}},
 	// CAMetalContextCreate() waits 30 s for an IOAcceleratorES service without
-	// a GPU: return NULL at once (mov x0, #0; ret).
-	{addr: 0x184614BFC, sum: "f184997d8d31ed2f4c5a5fe6b7583123a81f327384fef3e1d5560900fffea52a", words: []uint32{0xD2800000, 0xD65F03C0}},
+	// a GPU: return NULL at once (mov x0, #0; ret). The entry's pacibsppc is a
+	// NOP by now (plainPauth): the sum is over the rewritten words.
+	{addr: 0x184614BFC, sum: "88d80f7b2911f06874fd0a826e8b3fad222c3582edd1bcb142fe5f74f6bed796", words: []uint32{0xD2800000, 0xD65F03C0}},
 	// PencilKit +[PKMetalResourceHandler sharedResourceHandlerWithDevice:]
 	// makes a handler even for a nil device, and its block then builds compute
 	// pipelines from a nil device (Metal aborts "computeFunction must not be
 	// nil"): every app that shows PencilKit's canvas dies (Preview markup in
 	// Files). objc_direct: x0 is the class and x1 the device. Its pacibsppc
-	// becomes cbz x1 to -[PKSelectionView editingInteractionConfiguration]
+	// (a NOP by now, plainPauth) becomes cbz x1 to
+	// -[PKSelectionView editingInteractionConfiguration]
 	// (0x1C9D74820, mov x0, #0; ret): no device, no handler; a device goes on
 	// as before. (Old cache: 0x1CADFADFC -> 0x1CAE33654.)
-	{addr: 0x1C9D3CD0C, expect: []uint32{0xDAC1A7FE}, words: []uint32{cbz64(0x1C9D3CD0C, 1, 0x1C9D74820)}},
+	{addr: 0x1C9D3CD0C, expect: []uint32{insnNop}, words: []uint32{cbz64(0x1C9D3CD0C, 1, 0x1C9D74820)}},
 	// CA::OGL::Context::push_surface asserts on a surface missing from the context's lists
 	// (line 1309 in this build); the software context's IOSurface wrapper never adds its
 	// surface (the Metal one does), which ends backboardd at the app-to-home zoom. Its
@@ -916,13 +945,13 @@ var proMaxCodePatches = []codePatch{
 	// (Journal ends on that as it opens). -[CADisplay supportsExtendedColors] (which reads
 	// that bit and is what apps query) always reports YES. (Old cache: flags copy forced
 	// bit 3 at 0x1843DA054.)
-	{addr: 0x1842BE804, expect: []uint32{0xDAC1A7FE}, sum: "f184997d8d31ed2f4c5a5fe6b7583123a81f327384fef3e1d5560900fffea52a",
+	{addr: 0x1842BE804, expect: []uint32{insnNop}, sum: "88d80f7b2911f06874fd0a826e8b3fad222c3582edd1bcb142fe5f74f6bed796",
 		words: []uint32{0x52800020, 0xD65F03C0}},
 	// PosterBoard -[PBFHomeScreenPreviewImageBuilder _imageForView:]: draws the view's
 	// layer through a Metal texture and CARenderer, whose command queue is nil without a
 	// device. Draw it into a UIKit bitmap instead (layer.renderInContext: at its scale);
 	// see posterSnapshotProMax. (Old cache: 0x222D56470.)
-	{addr: posterPCProMax, expect: []uint32{0xDAC1A7FE}, sum: "6b96db091f60752662d976a0cfbf180e689c3af5f587c5972c9757d0155e6db7",
+	{addr: posterPCProMax, expect: []uint32{insnNop}, sum: "547d955c4b7ccb15426f7d0c6d47887353901909751bade9a53fbdf291e84377",
 		words: posterSnapshotProMax()},
 	// WebCore RenderLayerBacking::screenContentsFormats(): with a P3 display the web
 	// process paints RGBA10 ("b3a8") and RGBA16F ("w30r") tiles that the software
