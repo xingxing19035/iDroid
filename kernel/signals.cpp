@@ -1807,6 +1807,55 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
           try_heal_zero_x18_tsd_fault(uc, reinterpret_cast<uint64_t>(si->si_addr), th->tsd)) {
         return;
       }
+      // x21-form retain: the object's isa slot holds a garbage word (malloc free-list
+      // pointer / uninitialised memory) while the caller carries the correct signed
+      // class in x1 = tag|class|1 and the clean class in x2. Reconstruct class|1 from
+      // x2 (== x1 with its tag stripped) and replay the two instructions that used the
+      // bad isa: `and x17,x16,#mask` (pc-4) already ran, so fix x16/x17 here.
+      const uint64_t fault_pc = uc->uc_mcontext.pc;
+      const int obj_reg = fault_pc == 0x180405744ull ? 21 :   // x21-form
+                          fault_pc == 0x180405700ull ? 20 : -1;  // x20-form
+      if (g_strip_retain_tag && obj_reg >= 0 &&
+          vm::range_in_guest(uc->uc_mcontext.regs[obj_reg], 8) &&
+          vm::in_guest(uc->uc_mcontext.regs[2] & 0x00ffffffffffffffull)) {
+        uint64_t isa = 0;
+        const uint64_t good = (uc->uc_mcontext.regs[2] & 0x00ffffffffffffffull) | 1;
+        if (read_guest(uc->uc_mcontext.regs[obj_reg], &isa, 8) && isa != good) {
+          logf("ikernel: retain isa heal: obj %#llx isa %#llx -> %#llx (class|1)",
+               (unsigned long long)uc->uc_mcontext.regs[obj_reg], (unsigned long long)isa,
+               (unsigned long long)good);
+          uc->uc_mcontext.regs[16] = good;
+          uc->uc_mcontext.regs[17] = good & 0x7fffffffff8ull;
+          return;
+        }
+      }
+      // retain of an inline/immediate "object" (e.g. 0x1f, 0x4703): these are the
+      // payload of a Swift/objc tagged pointer whose high tag word was lost in this
+      // PAC-disabled environment. objc_retain of a tagged pointer is a no-op that
+      // returns its argument, so skip the ISA load and return to the caller with x0
+      // unchanged (it already holds the value).
+      if (g_strip_retain_tag && si->si_code == SEGV_MAPERR &&
+          uc->uc_mcontext.pc >= 0x180405240ull && uc->uc_mcontext.pc < 0x180406100ull &&
+          reinterpret_cast<uint64_t>(si->si_addr) < 0x100000000ull &&
+          (uc->uc_mcontext.regs[0] & 0xffffffff00000000ull) == 0) {
+        logf("ikernel: retain inline no-op: pc %#llx value %#llx",
+             (unsigned long long)uc->uc_mcontext.pc, (unsigned long long)uc->uc_mcontext.regs[0]);
+        uc->uc_mcontext.pc = uc->uc_mcontext.regs[30];
+        return;
+      }
+      // Swift lazy witness-table init: `cas x1,x12,[x8]` writes the initialised
+      // witness table into a gput slot that lives in a dyld_shared_cache page mapped
+      // r-xp. On a real device that page is __DATA_CONST and writable during lazy
+      // init. Promote this one page to writable (keeping exec) and replay the CAS.
+      if (g_strip_retain_tag && si->si_code == SEGV_ACCERR &&
+          uc->uc_mcontext.pc == 0x181c60580ull &&
+          vm::in_guest(reinterpret_cast<uint64_t>(si->si_addr))) {
+        const uint64_t page = reinterpret_cast<uint64_t>(si->si_addr) & ~0x3fffull;
+        if (vm::protect(page, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+          logf("ikernel: witness gput page made writable: %#llx", (unsigned long long)page);
+          return;  // replay the CAS on the now-writable page
+        }
+      }
       crash_report(sig, si, uc, "fault");
       break;
     }
