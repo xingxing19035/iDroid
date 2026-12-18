@@ -196,10 +196,50 @@ ChronoServices IconStore x2、SpringBoard SBCreateSnapshot x2、layeredIconCache
 | 31 | 0x2035E8A64 | tbz w0,#0 -> b +0x18(false 路径) | WeatherUI WeatherConditionBackgroundModel.canShowAnimatedBackground 走 disabled,保持渐变背景(commit b209e67) |
 | 32 | 0x2035AA87C | b.eq 0x2035AAD80 -> b 0x2035AAD80 (0x54002820 -> 0x14000141) | WeatherUI executeRequests: 清空 pendingRequests 后无条件走空队列出口,不再进入 VFX 批处理(commit 05f4b27) |
 
-### 4.5 剩余 2 处旧补丁语义对应的新目标(未完成)
+### 4.5 剩余 2 处旧补丁语义对应的新目标(未完成,改走真机崩溃定位)
 
-- WeatherUI WeatherConditionBackgroundManager.play(旧 0x2051E8F9C -> 0x2051EC290): play 强制惰性 VFXScene 导致 nil Metal device 崩溃; 需改为走 MicaBackgroundAnimation 非 VFX play 路径。新缓存中已定位 VFXScene 惰性 getter(async entry 0x2035A5710, resume 0x2035AB41C..0x2035AB744)及其 6 个 async 调用点(0x2035A5040/0x2035A5144、0x2035A57E4/0x2035A58B8、0x20388794C/0x203887998),但 play/pause 方法本体尚未锁定。
-- WeatherUI WeatherConditionBackgroundManager.pause(旧 0x2051E9018, 4 词序列 cbz x21/+0x38; mov x20,x19; blr x0; b +0x38): 同步调用 completion 后走常规返回。同样待锁定方法本体。
+- WeatherUI WeatherConditionBackgroundManager.play(旧 0x2051E8F9C -> MicaBackgroundAnimation 非 VFX play): play 强制惰性 VFXScene 导致 nil Metal device 崩溃。
+- WeatherUI WeatherConditionBackgroundManager.pause(旧 0x2051E9018): 同步调用 completion 后走常规返回。
+
+**2026-12-18 静态分析结论(已完成大量排除工作):**
+
+1. 上游 tiann/iDroid 的定位方式本身就是**真机崩溃回溯**(#1911 回溯直接给出旧缓存
+   pause 返回路径 0x2051e9050),静态定位同样困难的 play/pause 应沿用该路径:
+   先刷入含 31 条补丁的缓存,取 Weather.app 崩溃日志,回溯帧即为新缓存的
+   play/pause 地址。这是与"真机验证"步骤合并的必经之路。
+2. #1911 崩溃链(旧缓存,内→外): swift_getObjectType ← VFX 框架 5 帧
+   (0x1b25ed4cc/0x1b25e85e0/0x1b25e8298/0x1b25eca08/0x1b25ec1f8)
+   ← WeatherUI 0x204eb3678 ← MapsUI 0x1c7c1b834 ← MapsUI 0x1c7c1bf5c
+   ← WeatherUI 0x204e97644(scene 强制函数) ← 0x2051e9050(pause 返回路径) ← Weather.app。
+   新缓存同为 24B156,WeatherUI 之外的框架布局基本不变
+   (VFX 0x1b1bf2000..0x1b2bae000、MapsUI 0x1c7a71000..0x1c7c67000 地址可直接对上),
+   WeatherUI 内部则完全重排,不能按旧偏移平移。
+3. WeatherConditionBackgroundManager 类(Swift,非 @objc 类,无 runtime class):
+   - 描述符 0x203a93e74(name→"WeatherConditionBackgroundManager"@0x203a59e60,
+     注意相邻 0x203a59e7c 是另一个串 "WeatherConditionBackgroundManagerType");
+   - 类型元数据访问器 0x203584270(缓存槽 0x276289f70),WeatherUI 内**零**直接
+     调用者(仅 app 经 GOT 槽调用);
+   - 14 个存储字段,偏移向量 0x276289fc0 起: 0x10/0x18/0x20/0x28/0x38/0x40/0x68/
+     0x90/0x98/0xa0/0xa8/0xb0/0xb8/0xc0;__IVARS__ 记录 0x26a08b1f0(14 项);
+   - 该构建**不使用描述符 vtable 表**(描述符尾部无 25 项方法表),方法经运行时
+     元数据分派;元数据区 0x27628a030 起散布 impl 指针: 0x2038cfefc(async 入口,
+     帧 0xC1,body 0x203585738——body 构建 "VFXBackground…" 字符串,疑似 scene
+     构造/setup;仅其 thunk 一个调用者,即全部调用走元数据分派)、0x2036af744、
+     0x2036aed70(async thunk,body 0x203588908)、0x20396e22c/0x20396e240
+     (paciza+swift_task_create 风格 @objc async 包装,背后的槽 0x203600430/
+     0x203600434 实为泛型辅助函数 b 0x2035e6304/0x2035e59ec,已排除)。
+4. 指令形状差异: 新构建间接调用全部为带签名 blraa(全 WeatherUI 12750 处,
+   裸 blr 0 处),旧 pause 的 4 词形状(cbz/mov x20,x19/blr/b)及其放宽变体
+   (cbz/mov/blraa/b、mov x20,x19 后 4 词内 blraa 等)在新 WeatherUI 中
+   均无匹配——编译器寄存器分配与指令调度已完全改变,4 词签名不可用。
+   旧 pause 原始 4 词的 sum 也无法由补丁词反推(暴力 word3 imm26 全空间无解)。
+5. 已排除的候选: 0x2051ec290(新缓存该址为 C++ HOAZoomParameterInfo 代码)、
+   f0 0x2035a4f88/0x203887900(批处理循环)、0x2035a5710(容器扩容 async 辅助,
+   此前误判为 scene getter)、0x2035e59ec/0x2035e6304(泛型 enum 投影)、
+   manager 描述符区的 6 个反射辅助 impl。
+
+**结论: 不再消耗静态分析,阶段 B 以 31/33 收口,play/pause 交给真机验证阶段
+(崩溃回溯直接给地址),随阶段 C 真机流程一起完成。**
 
 ## 5. 阶段 C(未动,决定性门槛)
 
