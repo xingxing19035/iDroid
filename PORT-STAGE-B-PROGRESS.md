@@ -265,7 +265,29 @@ x1 指令编码来自 LLVM AArch64InstrFormats.td,并用缓存词频实证(全�
 - kernel isa_compat.cpp 新增 pauth_lr()(dyld 与程序代码逐条仿真)与 cpa()(ADDPT/SUBPT/MADDPT/MSUBPT,保留首操作数顶字节 tag); plain_forms.h 的 Lacks 增加 pauth_lr 字段,plain_form 覆盖寄存器形。
 - 验证: go test 全绿(with-apfs.sh)、plainformtest 全绿、全量重制备 BUILD_OK/PATCH_OK、6 个代表站点字节逐一核对。
 
-### 5.2 待做
+### 5.2 MTE 排查结论: 无需虚拟 MTE(2026-12-18)
+
+对 x1 缓存 5 个采样区(WeatherUI 5.7MB、相邻框架 9.6MB、3 个系统库区共 3.8MB)按 LLVM 编码扫描全部 MTE 指令族(IRG/GMI/ADDG/SUBG/LDG/STG/ST2G/STZG/LDGM/STGM/STZGM)。代码区真实命中为 0;数据 blob 区出现十余个候选,上下文均为无结构随机数据(纹理/资源),非指令。结论: 24B156 固件用户态不用 MTE,isa_compat 不需要虚拟标签机制。
+
+### 5.3 play/pause 静态反推最终结论: 定位必须走真机崩溃日志(2026-12-18)
+
+本轮最后尝试(全部落空,原因已查清):
+- WeatherUI 对 VFX(0x1b1bf2000..0x1b2bae000)与 MapsUI(0x1c7a71000..0x1c7c67000)的静态调用为 0(全镜像 bl 直方图 4.6 万条,跨镜像全部走 objc_msgSend/blraa 动态派发),旧崩溃链(#1911)在新缓存无法静态重建。
+- WeatherConditionBackgroundManager 是纯 Swift 类: class_ro_t 无 baseMethodList(无 @objc 方法表),__METACLASS_DATA__/__IVARS__ 存在但不含方法;vtable 描述符在本构建中不用于方法派发。
+- WeatherUI 无任何对 libswift_Concurrency 的直接调用(无 stub、无 GOT+blraa),async 方法全部经上下文里的 async 函数指针(blraa)间接进入。
+- manager 方法簇(0x2035A9000..0x2035B1000)内跨镜像调用只有 objc_msgSend,无 VFX。
+
+与上游一致(tiann/iDroid #1911 就是靠真机崩溃回溯拿到 pause 地址),剩余 2 处改由真机验证一步完成: 刷入含 31 条补丁的缓存 → Weather.app 触发动画 → 崩溃日志回溯帧直接给出新缓存 play/pause 地址。辅助工具 scripts/crash2addr.py: 输入崩溃帧地址,自动输出所属镜像、函数起始(pacibsppc 前扫)与指令上下文,已用已知地址验证。真机 runbook:
+1. 用 wsl_build_patch.sh 制备的缓存刷入(当前 cache-test 已含 31 补丁+plain 重写);
+2. 打开 Weather.app 任一含动态背景的页面,若 panic,取 ikernel/iOS crash log;
+3. `python scripts/crash2addr.py crash.log` → WeatherUI 侧最外帧即 play/pause 所在函数;
+4. 按旧补丁语义(play 入口 b 到 Mica 非 VFX play;pause completion 同步调用后返回)写两条补丁,重跑 wsl_build_patch.sh。
+
+### 5.4 kernel NDK 编译验证: 受网络阻塞,已最大限度本地验证(2026-12-18)
+
+- 本地无 NDK(ikernel 成品由维护者构建机产出);下载 NDK r29(1.2GB)实测全部可达源(direct/google/tencent/huawei/aliyun/jsdelivr/codeload)仅 10-30KB/s,需 10 小时以上,后台可断点续传下载中(E:/idroid-work/toolchain/ndk-dl/),落地后用 WSL clang --target=aarch64-linux-android 编译验证。
+- 已完成的替代验证: tests/host/plainformtest 全绿(覆盖 5.1 表中寄存器形 PAC*/AUT* SPPC→NOP、RET* SPPC→RET、ADDPT 等 plain_form 全部新分支);g++ -fsyntax-only 对 isa_compat.cpp 无新增错误(60 个报错均为预存 bionic/glibc 头差异)。
+
 
 - 虚拟 MTE 标签机制(x1 用户态 MTE 使用情况待查,可能不需要)。
 - kernel NDK 真实编译(本地无 NDK,g++ 语法检查仅排除新语法错误;现存报错均为 bionic/glibc 头差异的预存项)。
