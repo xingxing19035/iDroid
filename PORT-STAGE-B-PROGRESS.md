@@ -121,7 +121,7 @@
 
 ---
 
-## 4. 阶段 B2 进度:proMaxCodePatches 已完成 25 / 33
+## 4. 阶段 B2 进度:proMaxCodePatches 已完成 31 / 33
 
 ### 4.1 第一批(commit 0684709,经真实 prepare 验证)
 | # | 旧地址 | 新地址 | 改动 |
@@ -186,22 +186,20 @@ ChronoServices IconStore x2、SpringBoard SBCreateSnapshot x2、layeredIconCache
 验证:`wsl_build_patch.sh` 输出 BUILD_OK / PATCH_OK;`ct.py` 回读 patch 后字全部匹配
 (0x2434CB100 = 0x34000068;0x1C11ED934 = 0x1401E433;0x1C1266A00 起 20 字全对)。
 
-### 4.4 剩余 8 处旧补丁语义对应的新目标(未完成)
-- **ChronoServices IconStore x2**(.03;旧 0x18BFF7CAC / 0x18C07A738):新 build 在
-  `TtC14ChronoServices9IconStore` 的 Swift 写图标代码(0x18bde5xxx-0x18bdefxxx),
-  `ImageFormat` enum(astc/jpeg/heic/png,"heic" 0x18be21dba)+ `ImageFormat->UTType`
-  helper 0x18bd70ef8;待定位 heic 选择分支改为 png。
-- **PFFigEncodeCVPixelBufferToData/ToURL x2**(.13;旧 0x1B41B2820/0x1B41B2640,原补丁同字
-  `add x8,x8,#0x7a0`):`hvc1` 0x1b0c33d45 / `jpeg` 0x1b0c8748a 常量,0 直接引用;
-  待从 `__PFFigTranscodeImageToJPEG` 0x1b36d8714 等 PFFig 符号定位编码参数站点。
-- **WeatherUI x4**(.28;旧 0x204EF2CE0/0x204EB8A9C/0x2051E8F9C/0x2051E9018,均为 branch):
-  `WeatherConditionBackgroundManager` / `MicaBackgroundAnimation`,metadata 在 .54.dylddata;
-  待从 `pendingRequests` 串(0x20350356c)引用者定位方法。
-- **SpringBoard SBCreateSnapshotBelowWindow x2**(.36;旧 0x227045778/0x2270457B8):
-  新 build 只剩 `_SBCreateSnapshotBelowWindowWithOptions.cold.1` 0x225280f50,无正常符号;
-  待从日志/断言串(0x26b9848a8/0x26b9848c8)找调用点。
+### 4.4 第四批(第 26-31 处,均经真实 prepare 与回读验证)
 
----
+| # | 新地址 | 原词 -> 新词 | 语义 |
+|---|--------|--------------|------|
+| 26 | 0x2434CB100 | 单字 0x34000068 | H264SW frame_num 回绕(早于 commit 8e6c900) |
+| 27-28 | 0x1B36D8AB8 / 0x1B36D8C98 | adrp/add 'hvc1' -> 'jpeg' 常量对象 0x1E56A43A8 | PFFigEncodeCVPixelBufferToData/ToURL 编码器对象换 jpeg(commit 8e6c900) |
+| 29-30 | 0x18BD71018 / 0x18BD71068 | 两个格式分支 b -> 无条件落 PNG("public.png" 0x18BD710BC) | ChronoServices IconStore: heic 编码失败 -12782,改为 PNG 路径(commit b209e67) |
+| 31 | 0x2035E8A64 | tbz w0,#0 -> b +0x18(false 路径) | WeatherUI WeatherConditionBackgroundModel.canShowAnimatedBackground 走 disabled,保持渐变背景(commit b209e67) |
+| 32 | 0x2035AA87C | b.eq 0x2035AAD80 -> b 0x2035AAD80 (0x54002820 -> 0x14000141) | WeatherUI executeRequests: 清空 pendingRequests 后无条件走空队列出口,不再进入 VFX 批处理(commit 05f4b27) |
+
+### 4.5 剩余 2 处旧补丁语义对应的新目标(未完成)
+
+- WeatherUI WeatherConditionBackgroundManager.play(旧 0x2051E8F9C -> 0x2051EC290): play 强制惰性 VFXScene 导致 nil Metal device 崩溃; 需改为走 MicaBackgroundAnimation 非 VFX play 路径。新缓存中已定位 VFXScene 惰性 getter(async entry 0x2035A5710, resume 0x2035AB41C..0x2035AB744)及其 6 个 async 调用点(0x2035A5040/0x2035A5144、0x2035A57E4/0x2035A58B8、0x20388794C/0x203887998),但 play/pause 方法本体尚未锁定。
+- WeatherUI WeatherConditionBackgroundManager.pause(旧 0x2051E9018, 4 词序列 cbz x21/+0x38; mov x20,x19; blr x0; b +0x38): 同步调用 completion 后走常规返回。同样待锁定方法本体。
 
 ## 5. 阶段 C(未动,决定性门槛)
 
