@@ -1004,6 +1004,13 @@ bool read_guest(uint64_t addr, void* out, size_t n) {
          static_cast<ssize_t>(n);
 }
 
+// Writes to guest memory that may not be mapped: false where any of it is not.
+bool write_guest(uint64_t addr, const void* in, size_t n) {
+  iovec local = {const_cast<void*>(in), n}, remote = {reinterpret_cast<void*>(addr), n};
+  return process_vm_writev(static_cast<pid_t>(syscall(SYS_getpid)), &local, 1, &remote, 1, 0) ==
+         static_cast<ssize_t>(n);
+}
+
 // A C string of the guest's, for the log: up to cap - 1 bytes, as far as it can be read.
 void read_guest_string(uint64_t addr, char* out, size_t cap) {
   size_t n = 0;
@@ -1824,6 +1831,9 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
           logf("ikernel: retain isa heal: obj %#llx isa %#llx -> %#llx (class|1)",
                (unsigned long long)uc->uc_mcontext.regs[obj_reg], (unsigned long long)isa,
                (unsigned long long)good);
+          // Also write the clean isa back to the object's slot so future retains
+          // and uses of this object do not fault again on the same garbage word.
+          write_guest(uc->uc_mcontext.regs[obj_reg], &good, 8);
           uc->uc_mcontext.regs[16] = good;
           uc->uc_mcontext.regs[17] = good & 0x7fffffffff8ull;
           return;
